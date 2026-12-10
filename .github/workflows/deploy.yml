@@ -9,7 +9,7 @@ concurrency:
 jobs:
   deploy:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - name: Check out repository directly
         env:
@@ -55,7 +55,7 @@ jobs:
           umask 077
           key="$RUNNER_TEMP/oll-release.key"
           trap 'rm -f "$key"' EXIT
-          printf '%s' "$OLL_RELEASE_KEY" | base64 --decode > "$key"
+          printf '%s' "$OLL_RELEASE_KEY" | base64 -D > "$key"
           python publish.py release "$VERSION" "$key" release-output
           python - <<'PY'
           import updater, json, tempfile
@@ -66,11 +66,10 @@ jobs:
           PY
       - name: Build installation packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y nsis
+          brew install nsis
           python packaging/build.py "$VERSION"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" release-output/release.zip release-output/manifest.json release-output/OLL-Setup.exe release-output/OLL-Mac-Setup.zip --target "$GITHUB_SHA" --title "OLL Digitizing Suite v$VERSION" --generate-notes --latest
+          gh release create "v$VERSION" release-output/release.zip release-output/manifest.json release-output/OLL-Setup.exe release-output/OLL-Setup.dmg --target "$GITHUB_SHA" --title "OLL Digitizing Suite v$VERSION" --generate-notes --latest
