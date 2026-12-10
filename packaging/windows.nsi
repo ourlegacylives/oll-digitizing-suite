@@ -1,17 +1,17 @@
 Unicode true
 Name "OLL Digitizing Suite"
-OutFile "release-output/OLL-Setup.exe"
+OutFile "../release-output/OLL-Setup.exe"
 InstallDir "$LOCALAPPDATA\OLL Digitizing Suite"
 RequestExecutionLevel user
-Icon "logo.ico"
-UninstallIcon "logo.ico"
+Icon "../logo.ico"
+UninstallIcon "../logo.ico"
 Page instfiles
 UninstPage confirm
 UninstPage instfiles
 Section
   SetShellVarContext current
   SetOutPath "$INSTDIR"
-  File /r "setup-stage/windows/*"
+  File /r "../setup-stage/windows/*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OLL Digitizing Suite" "DisplayName" "OLL Digitizing Suite"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OLL Digitizing Suite" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
