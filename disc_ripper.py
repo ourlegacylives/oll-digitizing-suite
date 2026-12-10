@@ -1,0 +1,574 @@
+import base64
+import native_cd
+import plistlib
+import os, sys, shutil, subprocess, threading, queue, tempfile, traceback, ctypes, re, json, time
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+BG='#101521'; PANEL='#1b2434'; FIELD='#2b384d'; NAVY='#1c2754'; GOLD='#f9b43b'; WHITE='#f5f7fc'; MUTED='#aebbd0'
+ROOT=Path(__file__).resolve().parent
+VIDEO={'.mp4','.mov','.avi','.mpeg','.mpg','.m4v','.wmv','.mts','.m2ts','.mkv','.dat','.vob','.3gp','.asf','.webm','.mod','.ts'}
+PHOTO={'.jpg','.jpeg','.png','.tif','.tiff','.bmp','.gif','.heic','.webp','.pcd','.raw','.cr2','.nef'}
+AUDIO={'.wav','.mp3','.flac','.m4a','.wma','.ogg','.aac','.aiff'}
+class Cancelled(Exception): pass
+
+def publish_file(source,dest,stem,suffix):
+    # Reserve a unique destination without overwriting an existing customer file.
+    stem=stem.strip(' .') or 'Video'
+    if re.fullmatch(r'(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])',stem.split('.')[0]):stem='_'+stem
+    n=1
+    while True:
+        target=dest/(stem+('' if n==1 else f' ({n})')+suffix)
+        try:
+            with target.open('xb'):pass
+        except FileExistsError:
+            n+=1; continue
+        try:source.replace(target)
+        except Exception:
+            target.unlink(); raise
+        return target
+
+def drives():
+    if os.name=='nt':
+        return [f'{c}:\\' for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' if ctypes.windll.kernel32.GetDriveTypeW(f'{c}:\\')==5]
+    if sys.platform=='darwin':
+        try:
+            info=plistlib.loads(subprocess.check_output(['diskutil','list','-plist'],timeout=5))
+            result=[]
+            for disk in info.get('AllDisks',[]):
+                try:
+                    d=plistlib.loads(subprocess.check_output(['diskutil','info','-plist',disk],timeout=3))
+                    mount=d.get('MountPoint'); media=str(d.get('OpticalMediaType',''))
+                    if mount and (d.get('OpticalDeviceType') or media or d.get('FilesystemType')=='cddafs'):result.append(mount)
+                except Exception:continue
+            return sorted(set(result))
+        except Exception:return []
+    return [str(p) for base in ['/media','/run/media','/Volumes'] if Path(base).exists() for p in Path(base).glob('*') if p.is_dir()]
+
+def executable(name):
+    suffix='.exe' if os.name=='nt' else ''
+    for p in [ROOT/'bin'/(name+suffix),ROOT/(name+suffix),Path('C:/ffmpeg/bin')/(name+suffix)]:
+        if p.is_file(): return str(p)
+    return shutil.which(name) or (shutil.which(name.lower()) if sys.platform=='darwin' else None)
+
+def scan(root):
+    if os.name=='nt' and len(str(root))<=3:
+        try:
+            audio_tracks=native_cd.tracks(root)
+            if audio_tracks: return [('Audio CD track',root/f'Track{n:02}.cda') for n in audio_tracks]
+        except OSError: pass
+    if not root.is_dir(): raise ValueError('The disc cannot be read. Insert a disc, wait a few seconds, and scan again.')
+    # Check the DVD directory first; avoid traversing unrelated damaged files.
+    entries=list(root.iterdir())
+    folder=next((p for p in entries if p.name.upper()=='VIDEO_TS'),None)
+    if folder is not None:
+        dvd=sorted(p for p in folder.iterdir() if re.fullmatch(r'VTS_\d\d_0\.IFO',p.name,re.I))
+        if dvd:return [('DVD title set',p) for p in dvd]
+        if any(p.suffix.lower() in ('.ifo','.vob') for p in folder.iterdir()):return [('DVD title set',folder)]
+    if sys.platform=='darwin':
+        tracks=sorted(p for p in entries if p.is_file() and p.suffix.lower() in ('.aiff','.aif') and re.match(r'^\d+',p.name))
+        if tracks:return [('Mac audio CD track',p) for p in tracks]
+    files=sorted(p for p in root.rglob('*') if p.is_file() and not p.is_symlink())
+    dvd=[p for p in files if p.parent.name.upper()=='VIDEO_TS' and re.fullmatch(r'VTS_\d\d_0\.IFO',p.name,re.I)]
+    if dvd: return [('DVD title set',p) for p in dvd]
+    items=[]
+    for p in files:
+        ext=p.suffix.lower()
+        if ext=='.cda': kind='Audio CD track'
+        elif ext in VIDEO: kind='Video' if ext!='.dat' or p.parent.name.upper() in ('MPEGAV','MPEG2') else 'Other file'
+        elif ext in PHOTO: kind='Photo'
+        elif ext in AUDIO: kind='Audio file'
+        else: kind='Other file'
+        items.append((kind,p))
+    if not items: raise ValueError('No readable files were found. Audio CDs require a drive that exposes CDA tracks in Windows Explorer.')
+    return items
+
+def clock(seconds):
+    if seconds is None or seconds < 0: return '—'
+    seconds=int(seconds); return f'{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}'
+
+def hb_progress(line):
+    m=re.search(r'Encoding:.*?([0-9]+(?:\.[0-9]+)?)\s*%',line)
+    if not m:return None
+    fps=re.search(r'([0-9.]+)\s*fps',line,re.I)
+    eta=re.search(r'ETA\s+(\d+)h(\d+)m(\d+)s',line,re.I)
+    return min(100,float(m[1])), float(fps[1]) if fps else None, sum(int(x)*y for x,y in zip(eta.groups(),(3600,60,1))) if eta else None
+
+def preview_candidates(kind, p):
+    if kind != 'DVD title set':
+        return [p]
+    folder = p if p.is_dir() else p.parent
+    files = sorted(x for x in folder.iterdir() if re.fullmatch(r'VTS_\d{2}_[1-9]\d*\.VOB', x.name, re.I))
+    prefix = '' if p.is_dir() else p.name[:6].upper()
+    return sorted(files, key=lambda x: (not x.name.upper().startswith(prefix), x.name.upper()))
+
+def decode_preview(ff, kind, p, width, height):
+    errors=[]
+    for candidate in preview_candidates(kind,p)[:3]:
+        for seek in ([None] if kind=='Photo' else ['5',None]):
+            args=[ff,'-nostdin','-v','error']
+            if seek: args+=['-ss',seek]
+            args+=['-i',str(candidate),'-map','0:v:0','-frames:v','1','-vf',f'scale=iw*sar:ih,setsar=1,scale={width}:{height}:force_original_aspect_ratio=decrease','-f','image2pipe','-vcodec','png','-threads','1','pipe:1']
+            try:
+                r=subprocess.run(args,capture_output=True,timeout=8,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                if r.returncode==0 and r.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
+                    return base64.b64encode(r.stdout).decode('ascii')
+                errors.append(r.stderr.decode(errors='replace')[-500:] or 'No frame decoded.')
+            except (OSError,subprocess.TimeoutExpired) as e: errors.append(str(e))
+    raise RuntimeError('\n'.join(errors[-3:]) or 'No DVD video segments found.')
+
+def live_frame(ff, source, seconds, dvd_title=None):
+    # A separate, bounded read-only sample; never write to the optical drive.
+    args=[ff,'-nostdin','-v','error','-threads','1']
+    if dvd_title is not None:
+        args+=['-f','dvdvideo','-title',str(dvd_title)]
+    args+=['-ss',str(max(0,seconds)),'-i',str(source),'-map','0:v:0','-frames:v','1','-vf','scale=iw*sar:ih,setsar=1,scale=480:270:force_original_aspect_ratio=decrease','-c:v','png','-threads','1','-f','image2pipe','pipe:1']
+    r=subprocess.run(args,capture_output=True,timeout=4,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if r.returncode or not r.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise RuntimeError('Live frame unavailable')
+    return base64.b64encode(r.stdout).decode('ascii')
+
+
+from embedded import Embedded
+class App(Embedded):
+    def __init__(self, master):
+        super().__init__(master); self.title('OLL Disc Digitizing • 1.14'); self.geometry(f'{min(1180,self.winfo_screenwidth()-60)}x{min(760,self.winfo_screenheight()-100)}'); self.minsize(720,480); self.configure(bg=BG)
+        self.events=queue.Queue(); self.stop=threading.Event(); self.busy=False; self.items=[]; self.scanned=None; self.proc=None; self.started=None; self.last_update=None; self.eta=None; self.fps=None; self.percent=0
+        self.file_encoder=None; self.preferred_encoder=None; self.hb_capabilities={}; self.preview_token=0; self.preview_proc=None; self.preview_image=None; self.live_target=None; self.live_worker=False; self.live_last=0; self.live_generation=0; self.live_failures=0; self.source=tk.StringVar(); self.dest=tk.StringVar(value=str(Path.home()/'Videos')); self.name=tk.StringVar(value=''); self.audio=tk.StringVar(value='MP3'); self.other=tk.BooleanVar(value=True)
+        self.report_callback_exception=self.callback_error
+        s=ttk.Style(self); s.theme_use('clam')
+        s.configure('TButton',background=FIELD,foreground=WHITE,padding=12,font=('Segoe UI',13)); s.map('TButton',background=[('active','#414d63')]); s.configure('Gold.TButton',background=GOLD,foreground=BG,font=('Segoe UI',15,'bold'),padding=14); s.map('Gold.TButton',background=[('disabled','#766343'),('active','#ffd078')]); s.configure('TCombobox',padding=8); s.configure('Treeview',background=PANEL,fieldbackground=PANEL,foreground=WHITE,rowheight=30); s.configure('Treeview.Heading',background=FIELD,foreground=WHITE); s.map('Treeview',background=[('selected',NAVY)]); s.configure('Horizontal.TProgressbar',background=GOLD,troughcolor=FIELD,borderwidth=0)
+        header=tk.Frame(self,bg=NAVY,padx=24,pady=12); header.pack(fill='x'); self.logo=tk.PhotoImage(file=str(ROOT/'logo.png')).subsample(2); self.iconphoto(True,self.logo); tk.Label(header,image=self.logo,bg=NAVY).pack(side='left'); title=tk.Frame(header,bg=NAVY); title.pack(side='left',padx=15); self.label(title,'OUR LEGACY LIVES',11,GOLD,NAVY).pack(anchor='w'); self.label(title,'Disc Digitizing',26,WHITE,NAVY).pack(anchor='w')
+        body=tk.Frame(self,bg=BG,padx=24,pady=16); body.pack(fill='both',expand=True)
+        top=tk.Frame(body,bg=PANEL,padx=16,pady=12); top.pack(fill='x'); top.columnconfigure(1,weight=1)
+        self.label(top,'File name',12,WHITE).grid(row=0,column=0,sticky='w',pady=(0,8))
+        self.name_entry=ttk.Entry(top,textvariable=self.name,font=('Segoe UI',12)); self.name_entry.grid(row=0,column=1,sticky='ew',padx=12,pady=(0,8))
+        self.destbtn=ttk.Button(top,text='Choose folder',command=self.choose_dest); self.destbtn.grid(row=1,column=0,sticky='w'); self.dest_label=tk.Label(top,textvariable=self.dest,bg=PANEL,fg=MUTED,anchor='w',font=('Segoe UI',11)); self.dest_label.grid(row=1,column=1,sticky='ew',padx=12); self.dest_label.bind('<Configure>',lambda e:self.dest_label.configure(wraplength=max(100,e.width)))
+        self.summary=self.label(top,'Insert a disc to begin.',12,WHITE); self.summary.grid(row=2,column=0,columnspan=2,sticky='w',pady=(8,0))
+        footer=tk.Frame(body,bg=BG); footer.pack(side='bottom',fill='x')
+        self.status=self.label(footer,'Ready',16,GOLD,BG); self.status.pack(anchor='w'); self.progress=ttk.Progressbar(footer,maximum=100); self.progress.pack(fill='x',pady=(5,3)); self.metrics=self.label(footer,'',11,MUTED,BG); self.metrics.pack(anchor='w'); self.notice=self.label(footer,'Source disc protected • Read-only',10,'#65cf91',BG); self.notice.pack(anchor='w')
+        row=tk.Frame(footer,bg=BG); row.pack(fill='x',pady=(8,0)); self.start=ttk.Button(row,text='Start Ripping',style='Gold.TButton',command=self.start_rip,state='disabled'); self.start.pack(side='left',fill='x',expand=True); self.cancel=ttk.Button(row,text='Cancel',command=self.cancel_job,state='disabled'); self.cancel.pack(side='left',padx=8); ttk.Button(row,text='Open output',command=self.open_output).pack(side='left'); self.settings=ttk.Button(row,text='Setup',command=self.show_setup); self.settings.pack(side='right',padx=(8,0))
+        self.preview_caption=self.label(body,'Disc preview',10,MUTED,BG); self.preview_caption.pack(anchor='w',pady=(6,0)); self.preview=tk.Label(body,bg='black',fg=WHITE,text='Preview will appear here',font=('Segoe UI',15)); self.preview.pack(fill='both',expand=True,pady=12); self.preview.bind('<Double-Button-1>',lambda e:self.preview_selected())
+        self.setup_window=tk.Toplevel(self); self.setup_window.withdraw(); self.setup_window.title('Disc setup'); self.setup_window.geometry('650x420'); self.setup_window.configure(bg=PANEL); self.setup_window.transient(self.root); self.setup_window.protocol('WM_DELETE_WINDOW',self.setup_window.withdraw)
+        panel=tk.Frame(self.setup_window,bg=PANEL,padx=16,pady=12); panel.pack(fill='both',expand=True); self.label(panel,'Disc drive',13).pack(anchor='w'); self.combo=ttk.Combobox(panel,textvariable=self.source,state='readonly'); self.combo.pack(fill='x'); self.scanbtn=ttk.Button(panel,text='Retry reading disc',command=self.start_scan); self.scanbtn.pack(anchor='w',pady=8)
+        self.tree=ttk.Treeview(panel,height=4,columns=('type','file'),show='headings',selectmode='browse'); self.tree.heading('type',text='Type'); self.tree.heading('file',text='File / title'); self.tree.column('type',width=130,stretch=False); self.tree.column('file',width=280); self.tree.pack(fill='both',expand=True); self.previewbtn=ttk.Button(panel,text='Preview selected',command=self.preview_selected); self.previewbtn.pack(anchor='w',pady=8); ttk.Button(panel,text='Close setup',command=self.setup_window.withdraw).pack(anchor='e')
+        self.last_output=None; self.auto_key=None; self.auto_pending=False; self.refresh(); self.source.trace_add('write',self.invalidate); self.after(500,self.auto_detect); self.after(100,self.poll); self.protocol('WM_DELETE_WINDOW',self.close)
+    def show_setup(self):
+        self.setup_window.deiconify(); self.setup_window.lift()
+    def label(self,p,t,size=11,color=WHITE,bg=PANEL,bold=False): return tk.Label(p,text=t,font=('Segoe UI',size,'bold' if bold else 'normal'),fg=color,bg=bg,anchor='w')
+    def callback_error(self,*exc): messagebox.showerror('Something went wrong',str(exc[1]))
+    def invalidate(self,*_):
+        self.preview_token+=1; self.preview.configure(image='',text='Preview will appear here',height=3); self.scanned=None; self.items=[]; self.start.configure(state='normal' if self.source.get() and not self.busy else 'disabled'); self.tree.delete(*self.tree.get_children()); self.summary.configure(text='Waiting to read disc…')
+    def refresh(self):
+        if self.busy:return
+        d=drives(); self.combo.configure(values=d)
+        if d and self.source.get() not in d:self.source.set(d[0])
+        elif not d and self.source.get():self.source.set('')
+    def auto_detect(self):
+        # Probe only on a worker: an empty or damaged optical drive may respond slowly.
+        if not self.busy and not self.auto_pending and self.preview_proc is None:
+            self.refresh(); source=self.source.get(); self.auto_pending=True
+            def probe():
+                key=None
+                try:
+                    if source:
+                        root=Path(source)
+                        entries=tuple(sorted(p.name for p in root.iterdir()))
+                        if entries:
+                            serial=None
+                            if os.name=='nt':
+                                number=ctypes.c_uint32(); ok=ctypes.windll.kernel32.GetVolumeInformationW(ctypes.c_wchar_p(source),None,0,ctypes.byref(number),None,None,None,0)
+                                if ok:serial=number.value
+                            key=(source,serial,entries)
+                except OSError:pass
+                finally:self.events.put(('detected',(source,key)))
+            threading.Thread(target=probe,daemon=True).start()
+        self.after(2500,self.auto_detect)
+    def browse(self):
+        if self.busy:return
+        p=filedialog.askdirectory();
+        if p:self.source.set(p)
+    def choose_dest(self):
+        if self.busy:return
+        p=filedialog.askdirectory(initialdir=self.dest.get() if Path(self.dest.get()).is_dir() else str(Path.home()));
+        if p:self.dest.set(p)
+    def set_busy(self,b):
+        self.busy=b
+        self.live_generation+=1; self.live_target=None; self.live_failures=0; self.live_last=0
+        self.preview_caption.configure(text='Disc preview')
+        self.name_entry.configure(state='disabled' if b else 'normal')
+        self.previewbtn.configure(state='disabled' if b else 'normal')
+        if b:self.preview_token+=1
+        if not b:self.progress.stop(); self.progress.configure(mode='determinate')
+        self.scanbtn.configure(state='disabled' if b else 'normal'); self.cancel.configure(state='normal' if b else 'disabled'); self.combo.configure(state='disabled' if b else 'readonly'); self.destbtn.configure(state='disabled' if b else 'normal'); self.start.configure(state='normal' if not b and self.source.get() else 'disabled')
+    def launch(self,fn):
+        self.stop.clear(); self.started=time.monotonic(); self.last_update=self.started; self.eta=None; self.fps=None; self.percent=0; self.engine_name=''; self.set_busy(True)
+        def run():
+            try:fn()
+            except Cancelled:self.events.put(('cancelled',None))
+            except Exception as e:self.events.put(('error',str(e)))
+        threading.Thread(target=run,daemon=True).start()
+    def start_scan(self, rip_after=False):
+        if self.busy:return
+        if self.preview_proc is not None:
+            self.status.configure(text='Finishing preview…'); self.after(300,lambda:self.start_scan(rip_after) if not self.busy else None); return
+        if not self.source.get().strip():raise ValueError('Choose a disc drive first.')
+        root=Path(self.source.get()); self.invalidate(); self.status.configure(text='Reading disc…'); self.progress.configure(mode='indeterminate',value=0); self.progress.start(15)
+        def work():
+            for attempt in range(3):
+                self.check()
+                try:
+                    items=scan(root); break
+                except (OSError,ValueError) as e:
+                    if attempt==2:
+                        raise RuntimeError(f'Could not read {root} after three attempts. Check that the disc is seated and opens in File Explorer, then click Retry reading disc.\n\nDetails: {e}') from e
+                    self.events.put(('phase','Waiting for the disc drive…'))
+                    if self.stop.wait(2):raise Cancelled()
+            self.check(); self.events.put(('scan',(root,items,rip_after)))
+        self.launch(work)
+    def check(self):
+        if self.stop.is_set():raise Cancelled()
+    def command(self,args,report=None):
+        self.check()
+        with tempfile.TemporaryDirectory() as td, (Path(td)/'engine.log').open('wb') as log, (Path(td)/'engine.log').open('rb') as reader:
+            p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)); self.proc=p
+            try:
+                while p.poll() is None:
+                    if self.stop.wait(.2):
+                        p.terminate()
+                        try:p.wait(timeout=4)
+                        except subprocess.TimeoutExpired:p.kill();p.wait()
+                        raise Cancelled()
+                    if report:
+                        data=reader.read(65536)
+                        if data:report(data.decode(errors='replace'))
+                if report:
+                    data=reader.read()
+                    if data:report(data.decode(errors='replace'))
+                if p.returncode:
+                    reader.seek(0,2); reader.seek(max(0,reader.tell()-4000)); raise RuntimeError('Conversion failed.\n'+reader.read().decode(errors='replace'))
+            finally:self.proc=None
+
+    def start_rip(self):
+        if self.busy:return
+        if self.preview_proc is not None:
+            self.status.configure(text='Finishing preview…'); self.after(300,self.start_rip); return
+        if not self.name.get().strip():
+            messagebox.showerror('File name required','Enter a file name at the top of the window.'); self.name_entry.focus_set(); return
+        self.start_scan(rip_after=True)
+    def rip_scanned(self):
+        if self.busy or not self.scanned:return
+        if self.preview_proc is not None:raise ValueError('Wait for the preview to finish.')
+        automatic=True
+        root=self.scanned; items=[(k,p) for k,p in self.items if k!='Other file' or self.other.get()]; dest=Path(self.dest.get()).expanduser().resolve(); name=re.sub(r'[^\w .-]','_',self.name.get()).strip(' .') or 'Video'; audio=self.audio.get(); ff=executable('ffmpeg'); hb=executable('HandBrakeCLI')
+        if not items:raise ValueError('There are no files selected for export.')
+        if dest==root or root in dest.parents:raise ValueError('Choose a destination outside the disc.')
+        if (os.name=='nt' and ctypes.windll.kernel32.GetDriveTypeW(str(dest.anchor))==5) or (sys.platform=='darwin' and (dest==root.resolve() or root.resolve() in dest.parents)):raise ValueError('Optical drives are read-only in this application. Choose a hard drive or network folder.')
+        if any(k in ('Video','DVD title set','Audio CD track','Mac audio CD track') for k,p in items) and not ff:raise ValueError('FFmpeg is missing. Run the installation script or put ffmpeg.exe in the bin folder.')
+        if any(k=='DVD title set' for k,p in items) and not hb:raise ValueError('HandBrakeCLI is missing. Run the installation script or put HandBrakeCLI.exe in the bin folder.')
+        dest.mkdir(parents=True,exist_ok=True); self.progress.configure(mode='determinate',value=0)
+        if any(k=='DVD title set' for k,p in items):items=[next((k,p) for k,p in items if k=='DVD title set')]
+        def work():
+            stage=Path(tempfile.mkdtemp(prefix=name+' - incomplete - ',dir=dest)); failures=[]; total=len(items)
+            try:
+                for i,(kind,p) in enumerate(items):
+                    self.check(); self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}'))); rel=p.relative_to(root); out=stage/rel
+                    if kind not in ('DVD title set','Audio CD track'):out.parent.mkdir(parents=True,exist_ok=True)
+                    try:
+                        if kind=='DVD title set':
+                            # HandBrake title numbers are not VTS numbers; scan once and export all detected titles.
+                            if i:continue
+                            self.dvd(hb,root,stage,automatic)
+                        elif kind=='Video':
+                            out=out.with_name(out.name+'.mp4'); self.fast_video(ff,p,out,i,total)
+                        elif kind=='Mac audio CD track':
+                            track=int(re.match(r'\d+',p.name).group()); out=stage/f'{name} - Track {track:02}.mp3'
+                            self.command([ff,'-nostdin','-n','-i',str(p),'-c:a','libmp3lame','-b:a','320k',str(out)])
+                        elif kind=='Audio CD track':
+                            track=int(re.search(r'\d+',p.stem).group()); wav=stage/f'{name} - Track {track:02}.wav'
+                            native_cd.extract(root,track,wav,self.check,lambda fraction:self.events.put(('progress',(100*(i+fraction*.9)/total,f'Reading track {track:02}'))))
+                            self.command([ff,'-nostdin','-n','-i',str(wav),'-c:a','libmp3lame','-b:a','320k',str(wav.with_suffix('.mp3'))]); wav.unlink()
+                        else:
+                            with p.open('rb') as src,out.open('xb') as dst:
+                                while True:
+                                    self.check(); chunk=src.read(1024*1024)
+                                    if not chunk:break
+                                    dst.write(chunk)
+                            if out.stat().st_size!=p.stat().st_size:raise IOError('Copied file size does not match.')
+                    except Cancelled:raise
+                    except Exception as e:failures.append(f'{p.name}: {e}')
+                if failures:raise RuntimeError('\n\n'.join(failures))
+                self.check()
+                videos=sorted(p for p in stage.rglob('*.mp4') if p.is_file())
+                for index, video in enumerate(videos,1):
+                    self.check()
+                    stem=name if len(videos)==1 else f'{name} - {index:02}'
+                    publish_file(video,dest,stem,'.mp4')
+                for item in sorted(stage.rglob('*')):
+                    if item.is_file() and item.suffix.lower()!='.partial':
+                        self.check(); publish_file(item,dest,item.stem,item.suffix)
+                # Only remove empty staging directories; retain failed encoder artifacts.
+                for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):
+                    try:folder.rmdir()
+                    except OSError:pass
+                try:stage.rmdir()
+                except OSError:pass
+                self.events.put(('done',dest))
+            except Cancelled:self.events.put(('partial',stage));raise
+            except Exception as e:raise RuntimeError(f'{e}\n\nIncomplete files retained in:\n{stage}') from e
+        self.launch(work)
+    def fast_video(self,ff,source,out,index,total):
+        # Benchmark actual encoder initialization on synthetic frames, never on the disc.
+        configs={
+            'h264_qsv':['-c:v','h264_qsv','-preset','veryfast','-global_quality','20'],
+            'h264_nvenc':['-c:v','h264_nvenc','-preset','p4','-cq','20','-b:v','0'],
+            'h264_amf':['-c:v','h264_amf','-quality','speed','-rc','cqp','-qp_i','20','-qp_p','20'],
+            'libx264':['-c:v','libx264','-preset','veryfast','-crf','18']}
+        if self.file_encoder is None:
+            self.events.put(('phase','Checking fastest video encoder…'))
+            scores=[]
+            for name,opts in configs.items():
+                self.check(); started=time.monotonic()
+                try:
+                    r=subprocess.run([ff,'-nostdin','-v','error','-f','lavfi','-i','testsrc2=size=720x480:rate=30','-frames:v','90',*opts,'-f','null','-'],capture_output=True,timeout=12,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    if r.returncode==0:scores.append((time.monotonic()-started,name))
+                except (OSError,subprocess.TimeoutExpired):pass
+            self.file_encoder=[name for _,name in sorted(scores)]
+        probe=executable('ffprobe'); duration=0
+        if probe:
+            try:
+                r=subprocess.run([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',str(source)],capture_output=True,text=True,timeout=15,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)); duration=float(r.stdout.strip())
+            except Exception:pass
+        self.events.put(('live_source',(source,None,duration))); label=f'Ripping video {index+1} of {total}'; pending=''; fps=None
+        def report(chunk):
+            nonlocal pending,fps
+            pending+=chunk; lines=pending.split('\n'); pending=lines.pop()[-8192:]
+            for line in lines:
+                key,_,value=line.strip().partition('=')
+                try:
+                    if key=='fps':fps=float(value)
+                    if key=='out_time_us' and duration>0:
+                        sec=int(value)/1000000; pct=min(99.9,max(0,100*sec/duration)); self.events.put(('live',(100*(index+pct/100)/total,label,pct,fps,None)))
+                except ValueError:pass
+        choices=list(dict.fromkeys(self.file_encoder+['libx264']))
+        for name in choices:
+            self.check(); self.events.put(('engine',name)); pending=''
+            try:
+                self.command([ff,'-nostdin','-n','-hide_banner','-loglevel','error','-progress','pipe:1','-nostats','-i',str(source),'-map','0:v:0','-map','0:a:0?','-vf','yadif=deint=interlaced,pad=ceil(iw/2)*2:ceil(ih/2)*2',*configs[name],'-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-movflags','+faststart',str(out)],report)
+                self.verify_video(out); return
+            except Cancelled:raise
+            except Exception:
+                if name=='libx264':raise
+                if out.exists():out.rename(out.with_name(out.name+'.'+name+'.partial'))
+                self.events.put(('phase','Trying another video encoder…'))
+
+    def dvd(self,hb,root,stage,automatic):
+        self.events.put(('phase','Scanning DVD titles…'))
+        source = next((p for p in root.iterdir() if p.is_dir() and p.name.upper()=='VIDEO_TS'), root)
+        # Use the DVD video folder directly, including for the subsequent encode.
+        with tempfile.TemporaryDirectory() as td:
+            log=Path(td)/'scan.txt'
+            with log.open('wb') as f:
+                p=subprocess.Popen([hb,'-i',str(source),'-t','0','--scan','--json','--previews','1'],stdout=f,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)); self.proc=p
+                try:
+                    while p.poll() is None:
+                        if self.stop.wait(.2):p.kill();p.wait();raise Cancelled()
+                finally:self.proc=None
+            raw=log.read_text(errors='replace'); marker=raw.find('Title Set:'); start=raw.find('{',marker) if marker>=0 else -1
+            if start<0:raise RuntimeError(f'DVD titles could not be read from {source}.\n\nHandBrake details:\n{raw[-2400:]}')
+            data=json.JSONDecoder().raw_decode(raw[start:])[0]; titles=data.get('TitleList',[])
+            if not titles:raise RuntimeError(f'No playable DVD titles found in {source}.\n\nHandBrake details:\n{raw[-1800:]}')
+            for i,t in enumerate(titles):
+                idx=t['Index']; self.events.put(('live_source',(source,idx,t.get('Duration',{}).get('Ticks',0)/90000))); label=f'Ripping DVD title {i+1} of {len(titles)} (title {idx})'; self.events.put(('progress',(100*i/len(titles),label)))
+                pending=''
+                def report(chunk):
+                    nonlocal pending
+                    pending+=chunk
+                    lines=re.split(r'[\r\n]',pending); pending=lines.pop()[-8192:]
+                    for line in lines:
+                        result=hb_progress(line)
+                        if result:
+                            pct,fps,eta=result; self.events.put(('live',(100*(i+pct/100)/len(titles),label,pct,fps,eta)))
+                out=stage/f'Title {idx:02}.mp4'
+                base=[hb,'-i',str(source),'-t',str(idx),'-o',str(out),'-f','av_mp4','--all-audio','-E','av_aac','-B','192','--crop','0:0:0:0']
+                choices=self.hardware(hb) if automatic else []
+                if self.preferred_encoder in choices: choices.remove(self.preferred_encoder); choices.insert(0,self.preferred_encoder)
+                for encoder in choices+['x264']:
+                    pending=''; self.events.put(('engine',encoder))
+                    try:
+                        options=['-e',encoder,'-q','18' if encoder=='x264' else '20','--comb-detect','--decomb']
+                        if encoder=='x264': options+=['--encoder-preset','veryfast' if automatic else 'fast']
+                        if encoder=='qsv_h264':
+                            options+=['--encoder-preset','speed']
+                            if '--enable-hw-decoding' in self.hb_capabilities.get(hb,''): options+=['--enable-hw-decoding','qsv']
+                            if '--qsv-decoding' in self.hb_capabilities.get(hb,'') and '--enable-hw-decoding' not in options: options+=['--qsv-decoding']
+                        try:
+                            self.command(base+options,report)
+                        except RuntimeError:
+                            if '--enable-hw-decoding' not in options: raise
+                            if out.exists(): out.rename(out.with_name(out.stem+' - hardware decode attempt.partial'))
+                            self.events.put(('phase','Retrying Intel encoding with CPU decoding…'))
+                            self.command(base+options[:-2],report)
+                        self.verify_video(out,t)
+                        self.preferred_encoder=encoder
+                        break
+                    except Cancelled:raise
+                    except Exception:
+                        if encoder=='x264':raise
+                        if out.exists():out.rename(out.with_name(out.stem+' - failed '+encoder+'.partial'))
+                        self.events.put(('phase','Hardware encoder unavailable; trying another encoder…'))
+                        self.events.put(('progress',(100*i/len(titles),label)))
+                self.events.put(('progress',(100*(i+1)/len(titles),label+' • finished')))
+    def verify_video(self,out,title=None):
+        self.check()
+        if not out.is_file() or not out.stat().st_size: raise RuntimeError('Encoder produced no video.')
+        ff=executable('ffmpeg'); probe=executable('ffprobe')
+        if probe:
+            r=subprocess.run([probe,'-v','error','-show_streams','-show_format','-of','json',str(out)],capture_output=True,text=True,errors='replace',timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            if r.returncode: raise RuntimeError('MP4 verification failed: '+r.stderr)
+            info=json.loads(r.stdout); streams=info.get('streams',[])
+            if not any(x.get('codec_type')=='video' and x.get('codec_name')=='h264' for x in streams): raise RuntimeError('Export has no H.264 video.')
+            if title and title.get('AudioList') and not any(x.get('codec_type')=='audio' for x in streams): raise RuntimeError('Export is missing audio.')
+            duration=float(info.get('format',{}).get('duration',0)); expected=(title or {}).get('Duration',{}).get('Ticks',0)/90000
+            if duration<=0 or (expected and abs(duration-expected)>max(3,expected*.03)): raise RuntimeError('Export duration does not match the DVD title.')
+        self.command([ff,'-nostdin','-v','error','-xerror','-i',str(out),'-map','0:v:0','-frames:v','1','-f','null','-'])
+    def hardware(self,hb):
+        if hb in self.hb_capabilities:
+            return [e for e in ('qsv_h264','nvenc_h264','vce_h264') if re.search(r'\b'+e+r'\b',self.hb_capabilities[hb])]
+
+        try:
+            r=subprocess.run([hb,'--help'],capture_output=True,text=True,errors='replace',timeout=15,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            listing=r.stdout+r.stderr
+            self.hb_capabilities[hb]=listing
+            return [e for e in ('qsv_h264','nvenc_h264','vce_h264') if re.search(r'\b'+e+r'\b',listing)]
+        except Exception:return []
+    def preview_selected(self, automatic=False):
+        if self.busy or self.preview_proc is not None:return
+        selected=self.tree.selection()
+        if not selected:
+            if not automatic: messagebox.showinfo('Preview','Select a video or photo in Setup first.')
+            return
+        kind,p=self.items[self.tree.index(selected[0])]
+        if kind not in ('Video','Photo','DVD title set'):return
+        ff=executable('ffmpeg')
+        if not ff:
+            self.preview.configure(image='',text='Preview needs FFmpeg. Ripping may still work.')
+            if not automatic:messagebox.showerror('Preview','FFmpeg is missing. Place ffmpeg.exe beside the app or in bin.')
+            return
+        self.preview_token+=1; token=self.preview_token
+        self.preview.configure(image='',text='Loading preview…')
+        width=max(160,min(960,self.preview.winfo_width()-12)); height=max(90,min(540,self.preview.winfo_height()-12))
+        self.preview_proc=True
+        def work():
+            try:self.events.put(('preview',(token,decode_preview(ff,kind,p,width,height),None,automatic)))
+            except Exception as e:self.events.put(('preview',(token,None,str(e),automatic)))
+            finally:self.preview_proc=None
+        threading.Thread(target=work,daemon=True).start()
+    def request_live_frame(self,pct):
+        if not self.busy or self.stop.is_set() or not self.live_target or self.live_worker or self.live_failures>=2:return
+        now=time.monotonic()
+        if now-self.live_last<8:return
+        source,title,duration=self.live_target
+        if duration<=0:return
+        ff=executable('ffmpeg')
+        if not ff:return
+        self.live_last=now; self.live_worker=True; generation=self.live_generation
+        seconds=min(max(0,duration-1),duration*pct/100)
+        def work():
+            data=None
+            try:data=live_frame(ff,source,seconds,title)
+            except Exception:
+                if title is not None:
+                    try:
+                        files=preview_candidates('DVD title set',source)
+                        # Only approximate a single title set; never guess across unrelated recordings.
+                        if len({f.name[:6].upper() for f in files})==1 and title==1:
+                            sizes=[f.stat().st_size for f in files]; offset=sum(sizes)*min(.999,pct/100)
+                            for f,size in zip(files,sizes):
+                                if offset<size:
+                                    probe=executable('ffprobe'); local=0
+                                    if probe:
+                                        r=subprocess.run([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',str(f)],capture_output=True,text=True,timeout=3,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                                        local=max(0,float(r.stdout.strip())*offset/max(1,size)-1)
+                                    data=live_frame(ff,f,local); break
+                                offset-=size
+                    except Exception:pass
+            finally:self.events.put(('live_frame',(generation,data)))
+        threading.Thread(target=work,daemon=True).start()
+
+    def auto_preview(self):
+        self.preview_selected(automatic=True)
+    def cancel_job(self):self.stop.set();self.status.configure(text='Cancelling safely…')
+    def poll(self):
+        try:
+            while True:
+                k,v=self.events.get_nowait()
+                if k=='detected':
+                    self.auto_pending=False; source,key=v
+                    if not self.busy and source==self.source.get() and key!=self.auto_key:
+                        self.auto_key=key
+                        if key is None:self.invalidate(); self.status.configure(text='Insert a disc'); self.summary.configure(text='Insert a disc to begin.')
+                        else:self.start_scan()
+                elif k=='scan':
+                    self.scanned,self.items,rip_after=v; self.tree.delete(*self.tree.get_children());
+                    for kind,p in self.items:self.tree.insert('', 'end',values=(kind,str(p.relative_to(self.scanned))))
+                    self.summary.configure(text=f'{len(self.items)} items found • Ready to rip'); self.status.configure(text='Ready to rip'); self.set_busy(False)
+                    if rip_after:self.after_idle(self.rip_scanned)
+                    elif self.items:
+                        first=next((i for i,(kind,p) in enumerate(self.items) if kind in ('Video','Photo','DVD title set')),None)
+                        if first is not None:
+                            self.tree.selection_set(self.tree.get_children()[first]); self.after_idle(self.auto_preview)
+                elif k=='preview':
+                    token,data,error,automatic=v
+                    if token==self.preview_token:
+                        if not error:
+                            try:
+                                self.preview_image=tk.PhotoImage(data=data,format='png'); self.preview.configure(image=self.preview_image,text='',height=0)
+                            except tk.TclError as e:error=str(e)
+                        if error:
+                            self.preview.configure(text='Preview unavailable — you can still rip the disc',image='')
+                            if not automatic:messagebox.showerror('Preview unavailable',error)
+                elif k=='live_source':
+                    self.live_generation+=1; self.live_target=v; self.live_failures=0; self.live_last=0
+                    self.preview_caption.configure(text='Waiting for live preview…')
+                elif k=='live_frame':
+                    generation,data=v; self.live_worker=False
+                    if self.busy and generation==self.live_generation:
+                        if data:
+                            try:
+                                self.preview_image=tk.PhotoImage(data=data,format='png'); self.preview.configure(image=self.preview_image,text='',height=0)
+                                self.preview_caption.configure(text='Live preview • sampled from source')
+                            except tk.TclError:pass
+                        else:
+                            self.live_failures+=1
+                            if self.live_failures>=2:self.preview_caption.configure(text='Live preview unavailable • ripping continues')
+                elif k=='engine':self.notice.configure(text='Encoder: '+v+' • Source read-only'); self.engine_name=v
+                elif k=='phase':
+                    self.progress.configure(mode='indeterminate'); self.progress.start(15); self.status.configure(text=v); self.last_update=time.monotonic()
+                elif k=='progress':
+                    self.progress.stop(); self.progress.configure(mode='determinate',value=v[0]); self.percent=v[0]; self.status.configure(text=v[1]); self.last_update=time.monotonic(); self.eta=None; self.fps=None
+                elif k=='live':
+                    self.progress.stop(); self.progress.configure(mode='determinate')
+                    pct,label,titlepct,self.fps,self.eta=v; self.percent=pct; self.last_update=time.monotonic(); self.progress.configure(value=pct); self.status.configure(text=f'{label} • {titlepct:.1f}%'); self.request_live_frame(titlepct)
+                elif k=='done':self.last_output=v;self.percent=100;self.progress.configure(value=100);self.status.configure(text='Completed successfully');self.set_busy(False);messagebox.showinfo('Disc complete',f'Files saved to:\n{v}')
+                elif k=='error':self.status.configure(text='Unable to read or export disc');self.set_busy(False);messagebox.showerror('Disc needs attention',v)
+                elif k=='partial':self.last_output=v
+                elif k=='cancelled':self.status.configure(text='Cancelled • incomplete files retained if created');self.set_busy(False)
+        except queue.Empty:pass
+        finally:
+            if self.started is not None and self.busy:
+                now=time.monotonic(); speed=f'{self.fps:.1f} fps' if self.fps is not None else '—'; remaining=clock(max(0,self.eta-(now-self.last_update))) if self.eta is not None else '—'
+                self.metrics.configure(text=f'{self.percent:.1f}% overall | Elapsed {clock(now-self.started)} | Title ETA {remaining} | {speed}')
+                self.notice.configure(text=('Encoder: '+self.engine_name+' • Read-only' if self.engine_name else 'Source disc protected • Read-only') if now-self.last_update<60 else 'No progress update for 60+ seconds • engine may still be working')
+            elif self.started is not None:
+                self.metrics.configure(text=f'{self.percent:.1f}% overall | Elapsed {clock(time.monotonic()-self.started)}'); self.started=None; self.notice.configure(text='Source disc protected • Read-only')
+            self.after(100,self.poll)
+    def open_output(self):
+        p=self.last_output or Path(self.dest.get());
+        if not p.is_dir():raise ValueError('The output folder does not exist yet.')
+        if os.name=='nt':os.startfile(p)
+        else:subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',str(p)])
+    def close(self):
+        if self.busy:
+            if messagebox.askyesno('Operation in progress','Cancel the operation? Close the app after cancellation finishes.'):self.cancel_job()
+        else:self.destroy()

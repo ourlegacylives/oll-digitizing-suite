@@ -1,0 +1,54 @@
+"""Read-only Windows CD-DA extraction using documented CDROM IOCTLs."""
+import ctypes as C
+from ctypes import wintypes as W
+import os, struct, wave, time
+from contextlib import contextmanager
+
+@contextmanager
+def drive(root):
+    if os.name != 'nt': raise OSError('Audio CD extraction requires Windows.')
+    k=C.WinDLL('kernel32',use_last_error=True)
+    k.CreateFileW.argtypes=[W.LPCWSTR,W.DWORD,W.DWORD,C.c_void_p,W.DWORD,W.DWORD,W.HANDLE]; k.CreateFileW.restype=W.HANDLE
+    k.CloseHandle.argtypes=[W.HANDLE]; k.CloseHandle.restype=W.BOOL
+    k.DeviceIoControl.argtypes=[W.HANDLE,W.DWORD,C.c_void_p,W.DWORD,C.c_void_p,W.DWORD,C.POINTER(W.DWORD),C.c_void_p]; k.DeviceIoControl.restype=W.BOOL
+    h=k.CreateFileW('\\\\.\\'+str(root)[:2],0x80000000,3,None,3,0,None)
+    if h==C.c_void_p(-1).value: raise C.WinError(C.get_last_error())
+    def ioctl(code, data, size):
+        buf=C.create_string_buffer(size); count=W.DWORD(); inp=C.create_string_buffer(data) if data else None
+        if not k.DeviceIoControl(h,code,inp,len(data),buf,size,C.byref(count),None): raise C.WinError(C.get_last_error())
+        return buf.raw[:count.value]
+    try: yield ioctl
+    finally: k.CloseHandle(h)
+
+def parse_toc(data):
+    if len(data)<4: raise OSError('Invalid CD table of contents.')
+    first,last=data[2:4]; n=last-first+1
+    if not 1<=n<=99 or len(data)<4+8*(n+1): raise OSError('Incomplete CD table of contents.')
+    rows=[]
+    for i in range(n+1):
+        r=data[4+i*8:12+i*8]; m,s,f=r[5:8]; rows.append((r[2],r[1]&4,(m*60+s)*75+f-150))
+    return {t:(start,rows[i+1][2]) for i,(t,flags,start) in enumerate(rows[:-1]) if not flags and start>=0 and rows[i+1][2]>start}
+
+def tracks(root):
+    with drive(root) as io: return parse_toc(io(0x24000,b'',804))
+
+def extract(root,track,target,check,progress):
+    with drive(root) as io:
+        toc=parse_toc(io(0x24000,b'',804))
+        if track not in toc: raise OSError('Audio track not found. Reinsert the original disc.')
+        start,end=toc[track]; pos=start
+        with wave.open(str(target),'wb') as wav:
+            wav.setparams((2,2,44100,0,'NONE','not compressed'))
+            while pos<end:
+                check(); n=min(16,end-pos)
+                for attempt in range(3):
+                    try:
+                        # RAW_READ_INFO: byte offset in logical 2048-byte sectors, count, CDDA mode (2).
+                        raw=io(0x2403e,struct.pack('<qII',pos*2048,n,2),n*2352)
+                        if len(raw)!=n*2352: raise OSError('Short audio read.')
+                        break
+                    except OSError:
+                        if attempt==2: raise
+                        check(); time.sleep(.15)
+                # CD-DA raw samples returned by Windows are little-endian PCM.
+                wav.writeframesraw(raw); pos+=n; progress((pos-start)/(end-start))
