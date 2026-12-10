@@ -6,7 +6,7 @@ RequestExecutionLevel user
 Icon "../logo.ico"
 UninstallIcon "../logo.ico"
 Page instfiles
-UninstPage confirm
+UninstPage uninstConfirm
 UninstPage instfiles
 Section
   SetShellVarContext current
