@@ -1,0 +1,57 @@
+name: Build Mac installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: oll-mac-installer
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository directly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh auth setup-git
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Prepare Python environment
+        run: |
+          set -eu
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/oll-venv"
+          "$RUNNER_TEMP/oll-venv/bin/python" -m pip install cryptography
+          echo "$RUNNER_TEMP/oll-venv/bin" >> "$GITHUB_PATH"
+      - name: Fetch latest published release and matching source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh release view --json tagName --jq .tagName)
+          git fetch --depth=1 origin "refs/tags/$tag"
+          git checkout --detach FETCH_HEAD
+          mkdir -p release-output
+          gh release download "$tag" --pattern release.zip --pattern manifest.json --dir release-output
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+      - name: Verify signed update
+        run: |
+          python - <<'PY'
+          import updater, json, tempfile
+          from pathlib import Path
+          p=Path('release-output')
+          m=updater.verify((p/'manifest.json').read_bytes(),json.loads(Path('update-config.json').read_text()))
+          with tempfile.TemporaryDirectory() as d: updater.unpack((p/'release.zip').read_bytes(),m,Path(d)/'verified')
+          PY
+      - name: Build Mac installer
+        run: python packaging/build.py "$VERSION" mac
+      - name: Attach Mac installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" release-output/OLL-Setup.dmg --clobber

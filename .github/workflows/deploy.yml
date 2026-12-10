@@ -9,7 +9,7 @@ concurrency:
 jobs:
   deploy:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Check out repository directly
         env:
@@ -55,7 +55,7 @@ jobs:
           umask 077
           key="$RUNNER_TEMP/oll-release.key"
           trap 'rm -f "$key"' EXIT
-          printf '%s' "$OLL_RELEASE_KEY" | base64 -D > "$key"
+          printf '%s' "$OLL_RELEASE_KEY" | base64 --decode > "$key"
           python publish.py release "$VERSION" "$key" release-output
           python - <<'PY'
           import updater, json, tempfile
@@ -64,12 +64,24 @@ jobs:
           m=updater.verify((p/'manifest.json').read_bytes(),json.loads(Path('update-config.json').read_text()))
           with tempfile.TemporaryDirectory() as d: updater.unpack((p/'release.zip').read_bytes(),m,Path(d)/'verified')
           PY
-      - name: Build installation packages
+      - name: Build Windows installer
         run: |
-          brew install nsis
-          python packaging/build.py "$VERSION"
+          sudo apt-get update
+          sudo apt-get install -y nsis
+          python packaging/build.py "$VERSION" windows
+      - name: Carry forward Mac installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases" | python -c 'import json,sys; print(next((r["tag_name"] for page in json.load(sys.stdin) for r in page if not r["draft"] and not r["prerelease"] and any(a["name"]=="OLL-Setup.dmg" for a in r["assets"])), ""))')
+          if [ -n "$tag" ]; then
+            gh release download "$tag" --pattern OLL-Setup.dmg --dir release-output
+          else
+            echo 'No Mac DMG exists yet; run Build Mac installer after publishing.'
+          fi
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" release-output/release.zip release-output/manifest.json release-output/OLL-Setup.exe release-output/OLL-Setup.dmg --target "$GITHUB_SHA" --title "OLL Digitizing Suite v$VERSION" --generate-notes --latest
+          gh release create "v$VERSION" release-output/* --target "$GITHUB_SHA" --title "OLL Digitizing Suite v$VERSION" --notes "Windows: download OLL-Setup.exe. Mac: download OLL-Setup.dmg when available. Other assets are for automatic updates." --latest
