@@ -1,0 +1,59 @@
+name: Deploy OLL update
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: oll-release
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install cryptography
+      - name: Validate and select version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import os, re, subprocess, json
+          from pathlib import Path
+          import updater
+          for name in updater.FILES:
+              p = Path(name)
+              if not p.is_file(): raise SystemExit(f'Missing {name}')
+              if p.suffix == '.py': compile(p.read_bytes(), str(p), 'exec')
+          tags = json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',f'repos/{os.environ["GITHUB_REPOSITORY"]}/tags']))
+          versions = [tuple(map(int,t['name'][1:].split('.'))) for page in tags for t in page if re.fullmatch(r'v\d+\.\d+\.\d+',t['name'])]
+          base = updater.version(Path('version.txt').read_text().strip())
+          latest = max(versions, default=None)
+          v = base if latest is None or base > latest else (latest[0],latest[1],latest[2]+1)
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('VERSION='+'.'.join(map(str,v))+'\n')
+          PY
+      - name: Sign and verify package
+        env:
+          OLL_RELEASE_KEY: ${{ secrets.OLL_RELEASE_KEY }}
+        run: |
+          set -eu
+          umask 077
+          key="$RUNNER_TEMP/oll-release.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$OLL_RELEASE_KEY" | base64 --decode > "$key"
+          python publish.py release "$VERSION" "$key" release-output
+          python - <<'PY'
+          import updater, json, tempfile
+          from pathlib import Path
+          p=Path('release-output')
+          m=updater.verify((p/'manifest.json').read_bytes(),json.loads(Path('update-config.json').read_text()))
+          with tempfile.TemporaryDirectory() as d: updater.unpack((p/'release.zip').read_bytes(),m,Path(d)/'verified')
+          PY
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" release-output/release.zip release-output/manifest.json --target "$GITHUB_SHA" --title "OLL Digitizing Suite v$VERSION" --generate-notes --latest
