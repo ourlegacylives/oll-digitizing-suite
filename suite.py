@@ -3,6 +3,9 @@ from tkinter import messagebox, filedialog, ttk
 from pathlib import Path
 import os, sys, time, subprocess, threading, queue, shutil
 import updater
+import webbrowser, json
+from urllib.parse import urlsplit
+from tkinter import simpledialog
 ROOT=Path(__file__).resolve().parent
 os.environ['PATH']=os.pathsep.join([str(updater.ROOT/'bin'),os.environ.get('PATH','')]+(['/opt/homebrew/bin','/usr/local/bin'] if sys.platform=='darwin' else []))
 BG='#101521'; GOLD='#f9b43b'; WHITE='#f5f7fc'
@@ -39,7 +42,7 @@ class NavButton(tk.Canvas):
 
 
 # Conservative solid-blue detection; black and ordinary blue scenery are retained.
-def blue_ranges(path):
+def blue_ranges(path, progress=lambda x:None):
     import json
     info=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(path)]))
     duration=float(info['format']['duration']); audio=any(s['codec_type']=='audio' for s in info['streams'])
@@ -56,6 +59,7 @@ def blue_ranges(path):
                 if i-start>=15:runs.append((start/5,i/5))
                 start=None
             i+=1
+            if i%10==0:progress(min(99,100*i/5/max(duration,.01)))
         if p.wait()!=0:raise RuntimeError('Video scan failed')
         if start is not None and i-start>=15:runs.append((start/5,duration))
     finally:
@@ -67,20 +71,27 @@ def blue_ranges(path):
         if a>pos:keep.append((pos,a))
         pos=max(pos,b)
     if pos<duration:keep.append((pos,duration))
+    progress(100)
     return runs,keep,audio
 
 class ProcessApp(tk.Frame):
     def __init__(self,parent):
         super().__init__(parent,bg=BG); self.busy=False; self.worker=None; self.events=queue.Queue(); self.folder=tk.StringVar(); self.status=tk.StringVar(value='Choose a folder of videos.'); self.after_id=None
-        p=tk.Frame(self,bg=BG,padx=30,pady=24);p.pack(fill='both',expand=True)
-        tk.Label(p,text='Process Videos',bg=BG,fg=WHITE,font=('Segoe UI',25,'bold')).pack(anchor='w')
-        tk.Label(p,text='Remove solid blue capture screens. Black screens are preserved.',bg=BG,fg='#aebbd0',font=('Segoe UI',12)).pack(anchor='w',pady=(6,20))
-        row=tk.Frame(p,bg=BG);row.pack(fill='x');tk.Entry(row,textvariable=self.folder,font=('Segoe UI',12)).pack(side='left',fill='x',expand=True,ipady=8);NavButton(row,'Choose folder',self.choose).pack(side='left',padx=8)
-        tk.Label(p,text='Originals stay untouched. Results are saved in a Processed folder.',bg=BG,fg='#aebbd0').pack(anchor='w',pady=12)
-        self.start=NavButton(p,'Start processing',self.run);self.start.pack(anchor='w',pady=8)
-        self.bar=ttk.Progressbar(p,mode='determinate');self.bar.pack(fill='x',pady=12)
-        tk.Label(p,textvariable=self.status,bg=BG,fg=GOLD,anchor='w',wraplength=700,justify='left').pack(fill='x')
-        self.log=tk.Text(p,bg='#1b2434',fg=WHITE,relief='flat',height=10,state='disabled');self.log.pack(fill='both',expand=True,pady=12)
+        p=tk.Frame(self,bg=BG,padx=24,pady=14);p.pack(fill='both',expand=True)
+        tk.Label(p,text='Process videos',bg=BG,fg=WHITE,font=('Segoe UI',24,'bold')).pack(anchor='w')
+        tk.Label(p,text='Remove blue capture screens • Keep black screens and original files',bg=BG,fg='#aebbd0',font=('Segoe UI',11)).pack(anchor='w',pady=(2,12))
+        panel=tk.Frame(p,bg='#1b2434',padx=14,pady=10);panel.pack(fill='x')
+        tk.Label(panel,text='SOURCE FOLDER',bg='#1b2434',fg='#aebbd0',font=('Segoe UI',10,'bold')).pack(anchor='w')
+        row=tk.Frame(panel,bg='#1b2434');row.pack(fill='x',pady=(4,0));tk.Entry(row,textvariable=self.folder,font=('Segoe UI',11),bg='#101521',fg=WHITE,insertbackground=WHITE,relief='flat').pack(side='left',fill='x',expand=True,ipady=8);self.choose_btn=NavButton(row,'Browse',self.choose);self.choose_btn.pack(side='left',padx=(8,0))
+        row=tk.Frame(p,bg=BG);row.pack(fill='x',pady=8);self.start=NavButton(row,'Start processing',self.run);self.start.pack(side='left');tk.Label(row,text='Output: Processed subfolder',bg=BG,fg='#aebbd0').pack(side='left',padx=12)
+        panel=tk.Frame(p,bg='#1b2434',padx=14,pady=10);panel.pack(fill='x')
+        self.phase=tk.StringVar(value='Ready');self.detail=tk.StringVar(value='Waiting for videos');self.overall=tk.StringVar(value='0%');self.file_pct=tk.StringVar(value='0%')
+        def meter(label,var):
+            r=tk.Frame(panel,bg='#1b2434');r.pack(fill='x');tk.Label(r,text=label,bg='#1b2434',fg=WHITE,font=('Segoe UI',11,'bold')).pack(side='left');tk.Label(r,textvariable=var,bg='#1b2434',fg=GOLD,font=('Segoe UI',11,'bold')).pack(side='right');bar=ttk.Progressbar(panel,mode='determinate',style='OLL.Horizontal.TProgressbar');bar.pack(fill='x',pady=(3,8));return bar
+        self.bar=meter('Overall batch',self.overall);self.file_bar=meter('Current stage',self.file_pct)
+        tk.Label(panel,textvariable=self.status,bg='#1b2434',fg=GOLD,anchor='w',wraplength=700,justify='left').pack(fill='x')
+        tk.Label(p,text='Activity & completed files',bg=BG,fg=WHITE,font=('Segoe UI',12,'bold')).pack(anchor='w',pady=(10,4))
+        logrow=tk.Frame(p,bg=BG);logrow.pack(fill='both',expand=True);scroll=ttk.Scrollbar(logrow);scroll.pack(side='right',fill='y');self.log=tk.Text(logrow,bg='#1b2434',fg=WHITE,relief='flat',height=4,state='disabled',padx=10,pady=6,yscrollcommand=scroll.set);self.log.pack(fill='both',expand=True);scroll.config(command=self.log.yview)
         self.poll()
     def choose(self):
         if self.busy:return
@@ -90,7 +101,7 @@ class ProcessApp(tk.Frame):
         if self.busy:return
         p=Path(self.folder.get())
         if not self.folder.get() or not p.is_dir():messagebox.showinfo('Choose folder','Select a valid video folder.');return
-        self.busy=True;self.start.config(state='disabled');self.bar['value']=0
+        self.busy=True;self.start.config(state='disabled');self.bar['value']=0;self.file_bar['value']=0;self.overall.set('0%');self.file_pct.set('0%');self.choose_btn.config(state='disabled');self.log.config(state='normal');self.log.delete('1.0','end');self.log.config(state='disabled')
         self.worker=threading.Thread(target=self.work,args=(p,),daemon=True);self.worker.start()
     def work(self,p):
         import json, hashlib
@@ -101,11 +112,11 @@ class ProcessApp(tk.Frame):
             except (OSError,ValueError):history={}
             files=sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in {'.mp4','.mov','.avi','.mkv','.m4v','.mpg','.mpeg','.wmv'})
             for i,f in enumerate(files):
-                self.events.put(('status',f'{i+1} of {len(files)} · Scanning {f.name}')); tmp=None
+                self.events.put(('status',f'{i+1} of {len(files)} · Scanning {f.name}')); self.events.put(('file',0)); tmp=None
                 try:
                     st=f.stat(); sig=f'{st.st_size}:{st.st_mtime_ns}'; old=history.get(f.name,{})
                     if old.get('sig')==sig and (not old.get('output') or (out/old['output']).is_file()):counts['skipped']+=1;self.events.put(('log','Skipped · '+f.name));continue
-                    runs,keep,audio=blue_ranges(f)
+                    runs,keep,audio=blue_ranges(f,lambda v:self.events.put(('file',v)))
                     if not runs:counts['unchanged']+=1;entry={'sig':sig,'output':None};self.events.put(('log','No blue screen · '+f.name))
                     elif not keep:raise RuntimeError('Entire video appears blue; original retained')
                     else:
@@ -119,7 +130,18 @@ class ProcessApp(tk.Frame):
                         filters.append(''.join(labels)+f'concat=n={len(keep)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
                         cmd=['ffmpeg','-v','error','-nostdin','-n','-i',str(f),'-filter_complex',';'.join(filters),'-map','[v]','-c:v','libx264','-preset','fast','-crf','18','-pix_fmt','yuv420p']
                         if audio:cmd+=['-map','[a]','-c:a','aac','-b:a','192k']
-                        subprocess.run(cmd+['-movflags','+faststart',str(tmp)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+                        self.events.put(('file',0))
+                        import tempfile
+                        with tempfile.TemporaryFile() as err:
+                            proc=subprocess.Popen(cmd+['-progress','pipe:1','-nostats','-movflags','+faststart',str(tmp)],stdout=subprocess.PIPE,stderr=err,text=True)
+                            duration=sum(b-a for a,b in keep)
+                            for line in proc.stdout:
+                                if line.startswith('out_time_us='):
+                                    try:self.events.put(('file',min(99,100*int(line.split('=',1)[1])/1e6/max(duration,.01))))
+                                    except ValueError:pass
+                            if proc.wait():
+                                err.seek(0);raise RuntimeError(err.read().decode(errors='replace')[-600:] or 'Encoding failed')
+                        self.events.put(('file',100))
                         if not tmp.stat().st_size:raise RuntimeError('Empty output')
                         tmp.rename(target);entry={'sig':sig,'output':target.name};counts['processed']+=1;self.events.put(('log','Processed · '+f.name))
                     history[f.name]=entry; t=log.with_suffix('.tmp');t.write_text(json.dumps(history,indent=2));os.replace(t,log)
@@ -134,9 +156,10 @@ class ProcessApp(tk.Frame):
             while True:
                 k,v=self.events.get_nowait()
                 if k=='status':self.status.set(v)
-                elif k=='progress':self.bar['value']=v
+                elif k=='progress':self.bar['value']=v;self.overall.set(f'{v:.0f}%')
+                elif k=='file':self.file_bar['value']=v;self.file_pct.set(f'{v:.0f}%')
                 elif k=='log':self.log.config(state='normal');self.log.insert('end',v+'\n');self.log.see('end');self.log.config(state='disabled')
-                elif k=='done':self.busy=False;self.start.config(state='normal');self.status.set(v)
+                elif k=='done':self.busy=False;self.start.config(state='normal');self.choose_btn.config(state='normal');self.status.set(v)
         except queue.Empty:pass
         self.after_id=self.after(150,self.poll)
     def dispose(self):
@@ -242,7 +265,24 @@ class Suite(tk.Tk):
         tiles=tk.Frame(center,bg=BG); tiles.pack()
         for key,title,desc in [('tape','Digitize a Tape','VHS & videotapes'),('disc','Digitize a Disc','DVDs & CDs'),('process','Process Videos','Remove blue screens')]:
             self.tile(tiles,key,title,desc).pack(side='left',padx=9)
+        self.button(center,'Open Admin Console',self.open_admin_console).pack(pady=(16,0))
         tk.Label(center,text='Your memories, preserved.',font=('Segoe UI',11),bg=BG,fg='#8290a8').pack(pady=(25,0))
+    def open_admin_console(self):
+        config=updater.ROOT/'admin-console.json'
+        try: url=json.loads(config.read_text(encoding='utf-8')).get('url','')
+        except (OSError,ValueError,AttributeError): url=''
+        if not url:
+            url=simpledialog.askstring('Admin Console','Enter the HTTPS address of your OLL Client Management website:',parent=self)
+            if not url:return
+        url=url.strip()
+        try:
+            parsed=urlsplit(url)
+            if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password:raise ValueError()
+        except ValueError:
+            messagebox.showerror('Invalid address','Enter a valid HTTPS website address.');return
+        try:config.write_text(json.dumps({'url':url}),encoding='utf-8')
+        except OSError:pass
+        if not webbrowser.open(url):messagebox.showinfo('Admin Console',url)
     def tile(self,parent,key,title,desc):
         c=tk.Canvas(parent,width=222,height=222,bg=BG,highlightthickness=0,cursor='hand2',takefocus=True)
         def rounded(x,y,w,h,r,**kw):
@@ -251,13 +291,16 @@ class Suite(tk.Tk):
         rounded(72,25,78,78,19,fill='#303747',outline='')
         g=GOLD
         if key=='tape':
-            c.create_rectangle(87,46,135,81,outline=g,width=3)
-            for x in (99,123): c.create_oval(x-7,52,x+7,66,outline=g,width=3)
-            c.create_line(99,74,123,74,fill=g,width=3)
+            rounded(81,43,60,40,5,outline=g,fill='',width=2); rounded(89,49,44,19,4,outline=g,fill='',width=2)
+            for x in (99,123): c.create_oval(x-6,53,x+6,65,outline=g,width=2);c.create_oval(x-2,57,x+2,61,fill=g,outline='')
+            c.create_polygon(97,72,125,72,130,80,92,80,outline=g,fill='',width=2)
         elif key=='disc':
-            c.create_oval(87,40,135,88,outline=g,width=3); c.create_oval(105,58,117,70,outline=g,width=3); c.create_line(119,55,127,47,fill=g,width=3)
+            c.create_oval(85,38,137,90,outline=g,width=2); c.create_oval(101,54,121,74,outline=g,width=2);c.create_oval(108,61,114,67,fill=g,outline='');c.create_arc(91,44,131,84,start=30,extent=65,style='arc',outline=g,width=2);c.create_arc(91,44,131,84,start=210,extent=65,style='arc',outline=g,width=2)
         elif key=='process':
-            c.create_rectangle(86,44,136,84,outline=g,width=3); c.create_line(96,54,126,74,fill=g,width=3); c.create_line(96,74,126,54,fill=g,width=3)
+            rounded(82,43,58,40,5,outline=g,fill='',width=2)
+            for x in (89,133):
+                for y in (50,60,70):c.create_rectangle(x-2,y,x+2,y+4,fill=g,outline='')
+            c.create_oval(99,66,108,75,outline=g,width=2);c.create_oval(114,66,123,75,outline=g,width=2);c.create_line(106,67,122,51,fill=g,width=2);c.create_line(116,67,100,51,fill=g,width=2)
         c.create_text(111,129,text=title,font=('Segoe UI',16,'bold'),fill=WHITE)
         c.create_text(111,155,text=desc,font=('Segoe UI',11),fill='#b9c5d7')
         c.create_text(111,191,text='→',font=('Segoe UI',20),fill=g)
