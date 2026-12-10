@@ -105,3 +105,6 @@ The launcher retains previous files and can roll back if the updated UI fails to
 ## Known limitations
 
 Physical Windows CD extraction and audio byte order, Mac capture and disc hardware, and automatic restarts on physical stations have not been fully validated. Mac tape capture requests 30 fps; some devices may need a different mode. Mac audio CD extraction requires mounted AIFF tracks. Failed audio reads may retain incomplete files. Test representative media and verify recordings before using the suite for irreplaceable material.
+
+### Admin Console setup
+On each new installation, select Open Admin Console and enter your organization’s HTTPS website address. The address is stored in admin-console.json in the installation root, outside signed update payloads. Use Change address to edit it later. The console opens in the default browser.

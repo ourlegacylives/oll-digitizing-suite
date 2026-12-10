@@ -265,24 +265,42 @@ class Suite(tk.Tk):
         tiles=tk.Frame(center,bg=BG); tiles.pack()
         for key,title,desc in [('tape','Digitize a Tape','VHS & videotapes'),('disc','Digitize a Disc','DVDs & CDs'),('process','Process Videos','Remove blue screens')]:
             self.tile(tiles,key,title,desc).pack(side='left',padx=9)
-        self.button(center,'Open Admin Console',self.open_admin_console).pack(pady=(16,0))
+        console_row=tk.Frame(center,bg=BG); console_row.pack(pady=(16,0))
+        self.button(console_row,'Open Admin Console',self.open_admin_console).pack(side='left',padx=5)
+        tk.Button(console_row,text='Change address',command=self.change_admin_console,bg=BG,fg=GOLD,relief='flat',cursor='hand2').pack(side='left',padx=5)
         tk.Label(center,text='Your memories, preserved.',font=('Segoe UI',11),bg=BG,fg='#8290a8').pack(pady=(25,0))
-    def open_admin_console(self):
-        config=updater.ROOT/'admin-console.json'
-        try: url=json.loads(config.read_text(encoding='utf-8')).get('url','')
-        except (OSError,ValueError,AttributeError): url=''
-        if not url:
-            url=simpledialog.askstring('Admin Console','Enter the HTTPS address of your OLL Client Management website:',parent=self)
-            if not url:return
-        url=url.strip()
+    @staticmethod
+    def valid_console_url(url):
         try:
+            if not isinstance(url,str) or any(c.isspace() or ord(c)<32 for c in url) or '\\' in url:return False
             parsed=urlsplit(url)
-            if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password:raise ValueError()
-        except ValueError:
-            messagebox.showerror('Invalid address','Enter a valid HTTPS website address.');return
-        try:config.write_text(json.dumps({'url':url}),encoding='utf-8')
-        except OSError:pass
-        if not webbrowser.open(url):messagebox.showinfo('Admin Console',url)
+            return bool(parsed.scheme=='https' and parsed.hostname and parsed.username is None and parsed.password is None and (parsed.port is None or 0<parsed.port<=65535))
+        except ValueError:return False
+    def saved_console_url(self):
+        try:
+            url=json.loads((updater.ROOT/'admin-console.json').read_text(encoding='utf-8')).get('url','')
+            return url if self.valid_console_url(url) else ''
+        except (OSError,ValueError,AttributeError):return ''
+    def change_admin_console(self):
+        config=updater.ROOT/'admin-console.json'
+        initial=self.saved_console_url()
+        while True:
+            url=simpledialog.askstring('Admin Console','Enter the HTTPS address of your OLL Client Management website:',initialvalue=initial,parent=self)
+            if url is None:return None
+            url=url.strip()
+            if not self.valid_console_url(url):
+                messagebox.showerror('Invalid address','Enter a valid HTTPS website address.',parent=self);initial=url;continue
+            try:
+                tmp=config.with_suffix('.tmp');tmp.write_text(json.dumps({'url':url}),encoding='utf-8');os.replace(tmp,config)
+            except OSError as e:
+                messagebox.showerror('Unable to save address',str(e),parent=self);return None
+            return url
+    def open_admin_console(self):
+        url=self.saved_console_url() or self.change_admin_console()
+        if not url:return
+        try:
+            if not webbrowser.open(url):messagebox.showinfo('Admin Console',url,parent=self)
+        except (OSError,webbrowser.Error) as e:messagebox.showerror('Unable to open browser',str(e),parent=self)
     def tile(self,parent,key,title,desc):
         c=tk.Canvas(parent,width=222,height=222,bg=BG,highlightthickness=0,cursor='hand2',takefocus=True)
         def rounded(x,y,w,h,r,**kw):
