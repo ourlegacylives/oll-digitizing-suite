@@ -1,10 +1,10 @@
 import tkinter as tk
-from tkinter import messagebox, filedialog
+from tkinter import messagebox, filedialog, ttk
 from pathlib import Path
 import os, sys, time, subprocess, threading, queue, shutil
 import updater
 ROOT=Path(__file__).resolve().parent
-os.environ['PATH']=os.pathsep.join([str(ROOT/'bin'),os.environ.get('PATH','')]+(['/opt/homebrew/bin','/usr/local/bin'] if sys.platform=='darwin' else []))
+os.environ['PATH']=os.pathsep.join([str(updater.ROOT/'bin'),os.environ.get('PATH','')]+(['/opt/homebrew/bin','/usr/local/bin'] if sys.platform=='darwin' else []))
 BG='#101521'; GOLD='#f9b43b'; WHITE='#f5f7fc'
 class NavButton(tk.Canvas):
     # Canvas avoids Aqua overriding native Button background colors.
@@ -37,6 +37,111 @@ class NavButton(tk.Canvas):
         if kw:super().configure(**kw)
     configure=config
 
+
+# Conservative solid-blue detection; black and ordinary blue scenery are retained.
+def blue_ranges(path):
+    import json
+    info=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(path)]))
+    duration=float(info['format']['duration']); audio=any(s['codec_type']=='audio' for s in info['streams'])
+    p=subprocess.Popen(['ffmpeg','-v','error','-i',str(path),'-an','-vf','fps=5,scale=32:24','-pix_fmt','rgb24','-f','rawvideo','-'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    runs=[]; start=None; i=0
+    try:
+        while True:
+            b=p.stdout.read(2304)
+            if len(b)!=2304:break
+            r=b[0::3]; g=b[1::3]; bl=b[2::3]
+            good=sum(z>=90 and z-x>=45 and z-y>=35 for x,y,z in zip(r,g,bl))>=745 and max(bl)-min(bl)<=65 and max(r)-min(r)<=55 and max(g)-min(g)<=55
+            if good and start is None:start=i
+            if not good and start is not None:
+                if i-start>=15:runs.append((start/5,i/5))
+                start=None
+            i+=1
+        if p.wait()!=0:raise RuntimeError('Video scan failed')
+        if start is not None and i-start>=15:runs.append((start/5,duration))
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    keep=[]; pos=0
+    for a,b in runs:
+        # Retain a small safety margin at transitions to avoid cutting real footage.
+        a=0 if a==0 else min(b,a+.2); b=duration if b>=duration-.2 else max(a,b-.2)
+        if a>pos:keep.append((pos,a))
+        pos=max(pos,b)
+    if pos<duration:keep.append((pos,duration))
+    return runs,keep,audio
+
+class ProcessApp(tk.Frame):
+    def __init__(self,parent):
+        super().__init__(parent,bg=BG); self.busy=False; self.worker=None; self.events=queue.Queue(); self.folder=tk.StringVar(); self.status=tk.StringVar(value='Choose a folder of videos.'); self.after_id=None
+        p=tk.Frame(self,bg=BG,padx=30,pady=24);p.pack(fill='both',expand=True)
+        tk.Label(p,text='Process Videos',bg=BG,fg=WHITE,font=('Segoe UI',25,'bold')).pack(anchor='w')
+        tk.Label(p,text='Remove solid blue capture screens. Black screens are preserved.',bg=BG,fg='#aebbd0',font=('Segoe UI',12)).pack(anchor='w',pady=(6,20))
+        row=tk.Frame(p,bg=BG);row.pack(fill='x');tk.Entry(row,textvariable=self.folder,font=('Segoe UI',12)).pack(side='left',fill='x',expand=True,ipady=8);NavButton(row,'Choose folder',self.choose).pack(side='left',padx=8)
+        tk.Label(p,text='Originals stay untouched. Results are saved in a Processed folder.',bg=BG,fg='#aebbd0').pack(anchor='w',pady=12)
+        self.start=NavButton(p,'Start processing',self.run);self.start.pack(anchor='w',pady=8)
+        self.bar=ttk.Progressbar(p,mode='determinate');self.bar.pack(fill='x',pady=12)
+        tk.Label(p,textvariable=self.status,bg=BG,fg=GOLD,anchor='w',wraplength=700,justify='left').pack(fill='x')
+        self.log=tk.Text(p,bg='#1b2434',fg=WHITE,relief='flat',height=10,state='disabled');self.log.pack(fill='both',expand=True,pady=12)
+        self.poll()
+    def choose(self):
+        if self.busy:return
+        p=filedialog.askdirectory(initialdir=self.folder.get() or str(Path.home()));
+        if p:self.folder.set(p)
+    def run(self):
+        if self.busy:return
+        p=Path(self.folder.get())
+        if not self.folder.get() or not p.is_dir():messagebox.showinfo('Choose folder','Select a valid video folder.');return
+        self.busy=True;self.start.config(state='disabled');self.bar['value']=0
+        self.worker=threading.Thread(target=self.work,args=(p,),daemon=True);self.worker.start()
+    def work(self,p):
+        import json, hashlib
+        counts={'processed':0,'skipped':0,'unchanged':0,'failed':0}
+        try:
+            out=p/'Processed';out.mkdir(exist_ok=True); log=out/'.oll-blue-completed.json'
+            try:history=json.loads(log.read_text())
+            except (OSError,ValueError):history={}
+            files=sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in {'.mp4','.mov','.avi','.mkv','.m4v','.mpg','.mpeg','.wmv'})
+            for i,f in enumerate(files):
+                self.events.put(('status',f'{i+1} of {len(files)} · Scanning {f.name}')); tmp=None
+                try:
+                    st=f.stat(); sig=f'{st.st_size}:{st.st_mtime_ns}'; old=history.get(f.name,{})
+                    if old.get('sig')==sig and (not old.get('output') or (out/old['output']).is_file()):counts['skipped']+=1;self.events.put(('log','Skipped · '+f.name));continue
+                    runs,keep,audio=blue_ranges(f)
+                    if not runs:counts['unchanged']+=1;entry={'sig':sig,'output':None};self.events.put(('log','No blue screen · '+f.name))
+                    elif not keep:raise RuntimeError('Entire video appears blue; original retained')
+                    else:
+                        self.events.put(('status',f'{i+1} of {len(files)} · Removing blue screen from {f.name}'))
+                        target=out/(f.stem+'-'+f.suffix[1:].lower()+'-processed.mp4'); n=2
+                        while target.exists():target=out/(f.stem+f'-processed-{n}.mp4');n+=1
+                        tmp=target.with_suffix('.partial.mp4'); filters=[]; labels=[]
+                        for j,(a,b) in enumerate(keep):
+                            filters.append(f'[0:v:0]trim=start={a:.6f}:end={b:.6f},setpts=PTS-STARTPTS[v{j}]');labels.append(f'[v{j}]')
+                            if audio:filters.append(f'[0:a:0]atrim=start={a:.6f}:end={b:.6f},asetpts=PTS-STARTPTS[a{j}]');labels.append(f'[a{j}]')
+                        filters.append(''.join(labels)+f'concat=n={len(keep)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
+                        cmd=['ffmpeg','-v','error','-nostdin','-n','-i',str(f),'-filter_complex',';'.join(filters),'-map','[v]','-c:v','libx264','-preset','fast','-crf','18','-pix_fmt','yuv420p']
+                        if audio:cmd+=['-map','[a]','-c:a','aac','-b:a','192k']
+                        subprocess.run(cmd+['-movflags','+faststart',str(tmp)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+                        if not tmp.stat().st_size:raise RuntimeError('Empty output')
+                        tmp.rename(target);entry={'sig':sig,'output':target.name};counts['processed']+=1;self.events.put(('log','Processed · '+f.name))
+                    history[f.name]=entry; t=log.with_suffix('.tmp');t.write_text(json.dumps(history,indent=2));os.replace(t,log)
+                except Exception as e:
+                    counts['failed']+=1;self.events.put(('log',f'Not processed · {f.name}: {e}'))
+                    if tmp and tmp.exists():tmp.unlink()
+                finally:self.events.put(('progress',100*(i+1)/len(files)))
+        except Exception as e:self.events.put(('log',str(e)))
+        finally:self.events.put(('done',' · '.join(f'{v} {k}' for k,v in counts.items())))
+    def poll(self):
+        try:
+            while True:
+                k,v=self.events.get_nowait()
+                if k=='status':self.status.set(v)
+                elif k=='progress':self.bar['value']=v
+                elif k=='log':self.log.config(state='normal');self.log.insert('end',v+'\n');self.log.see('end');self.log.config(state='disabled')
+                elif k=='done':self.busy=False;self.start.config(state='normal');self.status.set(v)
+        except queue.Empty:pass
+        self.after_id=self.after(150,self.poll)
+    def dispose(self):
+        if self.after_id:self.after_cancel(self.after_id)
+
 class Suite(tk.Tk):
     def __init__(self):
         super().__init__(); self.title('OLL Digitizing Suite'); self.geometry(f'{min(1120,self.winfo_screenwidth()-50)}x{min(800,self.winfo_screenheight()-90)}'); self.minsize(800,550); self.configure(bg=BG); self.current=None; self.kind=None
@@ -45,12 +150,41 @@ class Suite(tk.Tk):
         self.body=tk.Frame(self,bg=BG); self.body.pack(fill='both',expand=True); self.protocol('WM_DELETE_WINDOW',self.quit_safe); self.home()
         self.update_queue=queue.Queue(); self.update_result=None; self.update_exit=False; self.update_checking=False
         self.update_label=tk.Label(self.nav,text='',bg='#1c2754',fg=GOLD,font=('Segoe UI',10)); self.update_label.pack(side='right',padx=10)
-        self.update_button=self.button(self.nav,'Updates',self.update_clicked); self.update_button.pack(side='right',padx=5)
+        self.update_button=self.button(self.nav,'About',self.show_about); self.update_button.pack(side='right',padx=5)
         self.version=(ROOT/'version.txt').read_text().strip(); self.update_label.config(text='v'+self.version)
         if os.environ.get('OLL_INSTALL_ROOT'):
             u=updater.ROOT/'.updates'; (u/'ready').touch()
             if (u/'notice').exists(): self.update_label.config(text=(u/'notice').read_text()); (u/'notice').unlink()
+        self.update_panel=tk.Frame(self,bg='#1b2434',padx=18,pady=10)
+        self.update_title=tk.Label(self.update_panel,bg='#1b2434',fg=GOLD,font=('Segoe UI',12,'bold'),anchor='w'); self.update_title.pack(fill='x')
+        self.update_detail=tk.Label(self.update_panel,bg='#1b2434',fg=WHITE,anchor='w'); self.update_detail.pack(fill='x')
+        style=ttk.Style(self); style.configure('OLL.Horizontal.TProgressbar',background=GOLD,troughcolor='#303d59')
+        self.update_bar=ttk.Progressbar(self.update_panel,mode='indeterminate',style='OLL.Horizontal.TProgressbar'); self.update_bar.pack(fill='x',pady=(6,0))
         self.after(1000,self.check_updates); self.after(500,self.poll_updates)
+        if ROOT != updater.ROOT and (ROOT/'create_shortcut.py').exists():
+            def refresh():
+                try: subprocess.run([sys.executable,str(ROOT/'create_shortcut.py')],cwd=updater.ROOT,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                except Exception: pass
+            threading.Thread(target=refresh,daemon=True).start()
+    def update_status(self,title,detail,working=False):
+        self.update_title.config(text=title); self.update_detail.config(text=detail)
+        if not self.update_panel.winfo_ismapped(): self.update_panel.pack(side='bottom',fill='x',before=self.body)
+        self.update_bar.stop()
+        if working:self.update_bar.config(mode='indeterminate'); self.update_bar.start(12)
+        else:self.update_bar.config(mode='determinate',value=100)
+    def show_about(self):
+        w=tk.Toplevel(self); w.title('About OLL'); w.configure(bg=BG); w.transient(self); w.resizable(False,False)
+        tk.Label(w,text='OLL Digitizing Suite',bg=BG,fg=GOLD,font=('Segoe UI',19,'bold')).pack(padx=30,pady=(22,8))
+        tk.Label(w,text='Version '+self.version,bg=BG,fg=WHITE).pack(pady=4)
+        tk.Label(w,text='Updates are checked automatically.',bg=BG,fg=WHITE).pack(padx=24,pady=8)
+        tk.Button(w,text='Check for updates',command=lambda:(w.destroy(),self.update_clicked())).pack(fill='x',padx=24,pady=5)
+        tk.Button(w,text='Uninstall information',command=self.uninstall_info).pack(fill='x',padx=24,pady=(5,20))
+    def uninstall_info(self):
+        if os.name=='nt':
+            if (updater.ROOT/'Uninstall.exe').exists():
+                messagebox.showinfo('Uninstall OLL','Close OLL, then open Windows Settings > Apps > Apps & features > OLL Digitizing Suite > Uninstall. Recordings are retained.')
+            else:messagebox.showinfo('Uninstall OLL','This is a manual installation. Close OLL, back up your recordings, then remove the application folder and desktop shortcut.')
+        else:messagebox.showinfo('Uninstall OLL','Close OLL and run Uninstall OLL.command from the installation folder, if present. Back up recordings first.')
     def check_updates(self):
         if self.update_checking:return
         self.update_checking=True
@@ -62,27 +196,27 @@ class Suite(tk.Tk):
         try:
             status,result=self.update_queue.get_nowait(); self.update_checking=False
             if status=='ok' and result:
-                self.update_result=result; self.update_label.config(text='Update '+result[2]+' available'); self.update_button.itemconfigure(self.update_button.label,text='Update ready')
-            elif status=='error':self.update_label.config(text='Update check unavailable')
-            else:self.update_label.config(text='v'+self.version)
+                self.update_result=result; self.update_label.config(text='Update '+result[2]+' available'); self.update_status('Update ready · v'+result[2],'Return Home when finished digitizing. Your recordings are safe.')
+            elif status=='error':self.update_label.config(text='Update check unavailable'); self.update_bar.stop(); self.update_panel.pack_forget()
+            else:self.update_label.config(text='v'+self.version); self.update_bar.stop(); self.update_panel.pack_forget()
             if self.update_result is None:self.after(1800000,self.check_updates)
         except queue.Empty:pass
         if self.update_result and self.current is None and not self.update_exit:
             # Only restart from the home screen, never while a tool is open.
-            self.update_exit=True; self.update_label.config(text='Updating in 10 seconds…'); self.after(10000,self.apply_update)
+            self.update_exit=True; self.update_label.config(text='Updating in 10 seconds…'); self.update_status('Installing shortly','OLL will restart automatically in 10 seconds.',True); self.after(10000,self.apply_update)
         self.after(500,self.poll_updates)
     def update_clicked(self):
         if self.update_result:
             if self.current is not None:messagebox.showinfo('Update available','Return home after digitizing to install the update.'); return
             self.apply_update()
-        else:self.update_label.config(text='Checking for updates…'); self.check_updates()
+        else:self.update_label.config(text='Checking for updates…'); self.update_status('Checking for updates','Looking for the latest version…',True); self.check_updates()
     def apply_update(self):
-        if self.current is not None:self.update_exit=False; return
+        if self.current is not None:self.update_exit=False; self.update_status('Update ready','Return Home when finished digitizing.'); return
         if not self.update_result:return
         try:
             raw,data,v=self.update_result; pending=updater.ROOT/'.updates'/'pending'; pending.mkdir(parents=True,exist_ok=True); (pending/'manifest').write_bytes(raw); (pending/'release.zip').write_bytes(data)
             self.destroy(); raise SystemExit(42)
-        except Exception as e:self.update_result=None; self.update_exit=False; self.update_label.config(text='Update could not be saved')
+        except Exception as e:self.update_result=None; self.update_exit=False; self.update_label.config(text='Update could not be saved'); self.update_status('Update could not be saved','Try again using About.'); self.after(1800000,self.check_updates)
     def button(self,p,text,cmd):
         return NavButton(p,text,cmd)
     def clear(self):
@@ -106,7 +240,7 @@ class Suite(tk.Tk):
         tk.Label(center,text='What would you like to do?',font=('Segoe UI',25,'bold'),bg=BG,fg=WHITE).pack()
         tk.Label(center,text='Choose a task to get started.',font=('Segoe UI',13),bg=BG,fg='#aebbd0').pack(pady=(7,25))
         tiles=tk.Frame(center,bg=BG); tiles.pack()
-        for key,title,desc in [('tape','Digitize a Tape','VHS & videotapes'),('disc','Digitize a Disc','DVDs & CDs')]:
+        for key,title,desc in [('tape','Digitize a Tape','VHS & videotapes'),('disc','Digitize a Disc','DVDs & CDs'),('process','Process Videos','Remove blue screens')]:
             self.tile(tiles,key,title,desc).pack(side='left',padx=9)
         tk.Label(center,text='Your memories, preserved.',font=('Segoe UI',11),bg=BG,fg='#8290a8').pack(pady=(25,0))
     def tile(self,parent,key,title,desc):
@@ -122,6 +256,8 @@ class Suite(tk.Tk):
             c.create_line(99,74,123,74,fill=g,width=3)
         elif key=='disc':
             c.create_oval(87,40,135,88,outline=g,width=3); c.create_oval(105,58,117,70,outline=g,width=3); c.create_line(119,55,127,47,fill=g,width=3)
+        elif key=='process':
+            c.create_rectangle(86,44,136,84,outline=g,width=3); c.create_line(96,54,126,74,fill=g,width=3); c.create_line(96,74,126,54,fill=g,width=3)
         c.create_text(111,129,text=title,font=('Segoe UI',16,'bold'),fill=WHITE)
         c.create_text(111,155,text=desc,font=('Segoe UI',11),fill='#b9c5d7')
         c.create_text(111,191,text='→',font=('Segoe UI',20),fill=g)
@@ -129,14 +265,16 @@ class Suite(tk.Tk):
         c.bind('<Enter>',lambda e:hover(True)); c.bind('<Leave>',lambda e:hover(False)); c.bind('<FocusIn>',lambda e:hover(True)); c.bind('<FocusOut>',lambda e:hover(False)); c.bind('<Button-1>',lambda e:self.open(key)); c.bind('<Return>',lambda e:self.open(key)); c.bind('<space>',lambda e:self.open(key))
         return c
     def open(self,kind):
-        if kind not in ('tape','disc'):return
+        if kind not in ('tape','disc','process'):return
         if not self.clear():return
         self.kind=kind
         try:
             if kind=='tape':from tape_digitizer import App
             elif kind=='disc':from disc_ripper import App
+            else:App=ProcessApp
             a=App(self.body);self.current=a;a.pack(fill='both',expand=True);self.back.config(state='normal')
-            if kind=='disc':
+            if kind=='process':a.folder.set(str(self.folder))
+            elif kind=='disc':
                 a.dest.set(str(self.folder));a.name.set(time.strftime('Disc %Y-%m-%d %H-%M-%S'));a.start.config(text='Start Digitizing');a.settings.config(text='Setup (advanced)')
             elif kind=='tape':
                 a.folder.set(str(self.folder/'Tapes' if self.folder.name.casefold()!='tapes' else self.folder));a.settings.config(text='Setup (advanced)')
@@ -149,6 +287,7 @@ class Suite(tk.Tk):
         if self.current:
             if self.kind=='tape':p=Path(self.current.folder.get())
             elif self.kind=='disc':p=Path(self.current.dest.get())
+            elif self.kind=='process':p=Path(self.current.folder.get())/'Processed'
         try:
             p.mkdir(parents=True,exist_ok=True)
             if os.name=='nt':os.startfile(str(p))
