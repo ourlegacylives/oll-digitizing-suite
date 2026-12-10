@@ -16,7 +16,5 @@ for platform in ('windows','mac'):
         p=stage/'mac'/'Install OLL.command'; shutil.copy2(root/'packaging/mac-setup.command',p); p.chmod(0o755)
         u=stage/'mac'/'Uninstall OLL.command'; shutil.copy2(root/'packaging/mac-uninstall.command',u); u.chmod(0o755)
         shutil.copy2(u,dest/'Uninstall OLL.command')
-        with zipfile.ZipFile(out/'OLL-Mac-Setup.zip','w',zipfile.ZIP_DEFLATED) as z:
-            for f in sorted((stage/'mac').rglob('*')):
-                if f.is_file(): z.write(f,f.relative_to(stage/'mac'))
+        subprocess.run([sys.executable, str(root/'packaging/build_mac.py'), str(stage/'mac'), str(out/'OLL-Setup.dmg'), version],check=True)
 subprocess.run(['makensis','packaging/windows.nsi'],check=True)

@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 DEST="$HOME/Applications/OLL Digitizing Suite"
 mkdir -p "$HOME/Applications"
 if [ -e "$DEST" ]; then
-  echo 'An installation already exists. Use its automatic updater instead.'
+  echo 'An installation already exists. To retry dependency setup, open Install tools.command in that folder.'
   read -r -p 'Press Enter to close'; exit 1
 fi
 mkdir "$DEST"
