@@ -11,11 +11,23 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: pip install cryptography
+      - name: Check out repository directly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh auth setup-git
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Prepare Python environment
+        run: |
+          set -eu
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/oll-venv"
+          "$RUNNER_TEMP/oll-venv/bin/python" -m pip install cryptography
+          echo "$RUNNER_TEMP/oll-venv/bin" >> "$GITHUB_PATH"
       - name: Validate and select version
         env:
           GH_TOKEN: ${{ github.token }}
