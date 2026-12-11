@@ -56,6 +56,8 @@ def parse_dshow(output):
         if name not in dest: dest.append(name)
     return v,a
 
+AUTO_STOP_SECONDS=900
+
 def capture(exe,source,raw,stop,events):
     # FFmpeg writes a recoverable Matroska master while sending a small preview to stdout.
     cmd=[exe,'-hide_banner','-loglevel','warning','-y',*capture_input(source,'512M'),'-map','0:v:0','-map','0:a:0','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-crf','16','-pix_fmt','yuv420p','-af','aresample=async=1000:first_pts=0','-c:a','aac','-b:a','256k','-ar','48000',str(raw),'-map','0:v:0','-vf','fps=10,scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2','-an','-pix_fmt','rgb24','-c:v','rawvideo','-threads','1','-f','fifo','-fifo_format','rawvideo','-queue_size','3','-drop_pkts_on_overflow','1','pipe:1']
@@ -80,13 +82,15 @@ def capture(exe,source,raw,stop,events):
         while True:
             data=p.stdout.read(480*270*3)
             if len(data)!=480*270*3: break
-            last_frame[0]=time.monotonic()
+            now=time.monotonic()
+            gap=now-last_frame[0]
+            last_frame[0]=now
             if events.qsize()>=4: continue
             frame=np.frombuffer(data,dtype=np.uint8).reshape(270,480,3)
             active=(frame.max(axis=2)>35)
             cols=np.where(active.mean(axis=0)>.8)[0]; rows=np.where(active.mean(axis=1)>.5)[0]
             crop=frame[rows[0]:rows[-1]+1,cols[0]:cols[-1]+1] if len(cols)>100 and len(rows)>100 else frame
-            events.put(('preview',(data,blue(crop))))
+            events.put(('preview',(data,blue(crop),now,gap)))
         code=p.wait()
     if code or not raw.exists() or not stop.is_set():
         detail=raw.with_suffix('.log').read_text(errors='replace')[-3500:]
@@ -160,7 +164,7 @@ class App(Embedded):
         top=tk.Frame(body,bg=PANEL,padx=12,pady=6); top.pack(fill='x'); self.folder=tk.StringVar(value=self.cfg.get('folder',str(Path.home()/'Videos'))); self.name=tk.StringVar(value=time.strftime('Tape %Y-%m-%d %H-%M')); self.label(top,'Recording name',13).grid(row=0,column=0,sticky='w'); ttk.Entry(top,textvariable=self.name,font=('Segoe UI',14)).grid(row=0,column=1,sticky='ew',padx=12); ttk.Button(top,text='Choose folder',command=self.choose).grid(row=1,column=0,sticky='w',pady=4); self.label(top,self.folder.get(),11,MUTED,textvariable=self.folder).grid(row=1,column=1,sticky='w',padx=12); top.columnconfigure(1,weight=1); ttk.Button(top,text='Open folder',command=self.open_folder).grid(row=1,column=2,sticky='e')
         self.preview_holder=tk.Frame(body,bg='black',height=80); self.preview_holder.pack_propagate(False); self.preview=tk.Label(self.preview_holder,bg='black',fg=WHITE,text='Connecting to capture card…',font=('Segoe UI',15)); self.preview.place(relwidth=1,relheight=1)
         self.status=tk.StringVar(value='Ready to digitize'); self.label(body,'',16,GOLD,BG,textvariable=self.status).pack(anchor='w'); self.clock=tk.StringVar(value=''); self.label(body,'',12,MUTED,BG,textvariable=self.clock).pack(anchor='w')
-        bar=tk.Frame(body,bg=BG); bar.pack(fill='x',pady=10); self.start=ttk.Button(bar,text='Start Digitizing',style='Gold.TButton',command=self.begin); self.start.pack(side='left',fill='x',expand=True); self.pause=ttk.Button(bar,text='Pause',command=self.toggle,state='disabled'); self.pause.pack(side='left',padx=8); self.finish=ttk.Button(bar,text='Finish & Save',command=self.end,state='disabled'); self.finish.pack(side='left'); self.settings=ttk.Button(bar,text='Setup',command=self.setup); self.settings.pack(side='right',padx=(8,0)); bar.pack_forget(); bar.pack(side='bottom',fill='x',pady=(6,0)); self.preview_holder.pack(fill='both',expand=True,pady=6); self.protocol('WM_DELETE_WINDOW',self.close); self.after(33,self.poll); self.after(300,self.restart_preview)
+        bar=tk.Frame(body,bg=BG); bar.pack(fill='x',pady=10); self.start=ttk.Button(bar,text='Start Digitizing',style='Gold.TButton',command=self.begin); self.start.pack(side='left',fill='x',expand=True); self.pause=ttk.Button(bar,text='Pause',command=self.toggle,state='disabled'); self.pause.pack(side='left',padx=8); self.finish=ttk.Button(bar,text='Finish & Save',command=self.end,state='disabled'); self.finish.pack(side='left'); self.cancel_stop=ttk.Button(bar,text='Keep recording',command=self.cancel_auto,state='disabled');self.cancel_stop.pack(side='left',padx=6); self.settings=ttk.Button(bar,text='Setup',command=self.setup); self.settings.pack(side='right',padx=(8,0)); bar.pack_forget(); bar.pack(side='bottom',fill='x',pady=(6,0)); self.preview_holder.pack(fill='both',expand=True,pady=6); self.protocol('WM_DELETE_WINDOW',self.close); self.after(33,self.poll); self.after(300,self.restart_preview)
     def label(self,p,text,size=12,fg=WHITE,bg=PANEL,**kw): return tk.Label(p,text=text,font=('Segoe UI',size),fg=fg,bg=bg,**kw)
     def stop_preview(self):
         self.preview_generation+=1
@@ -253,18 +257,21 @@ class App(Embedded):
             recovery=folder/'OLL Recovery';recovery.mkdir(exist_ok=True);raw=recovery/(uuid.uuid4().hex+'.mkv');self.savecfg()
         except Exception as e:messagebox.showerror('Cannot start',str(e));return
         if not self.stop_preview():messagebox.showerror('Camera busy','Wait a moment and try again.');return
-        self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg['video'],self.cfg['audio'])
+        self.blank_since=None;self.seen_picture=False;self.auto_cancelled=False;self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg['video'],self.cfg['audio'])
         def work():
             try:
                 capture(self.exe,source,raw,self.stop,self.events);self.events.put(('status','Checking for blank screens…'));export(self.exe,raw,out,list(self.pauses),self.events);self.events.put(('done',str(out)))
             except Exception as e:self.events.put(('error',str(e)+'\nRecovery location: '+str(raw.parent)))
         threading.Thread(target=work,daemon=True).start()
+    def cancel_auto(self):
+        self.auto_cancelled=True;self.blank_since=None;self.cancel_stop.config(state='disabled');self.status.set('Automatic stop disabled for this recording')
     def toggle(self):
+        self.blank_since=None
         if self.paused is None:self.paused=time.monotonic()-self.started;self.pause.config(text='Resume');self.status.set('Paused — this section will be skipped')
         else:self.pauses.append((self.paused,time.monotonic()-self.started));self.paused=None;self.pause.config(text='Pause')
     def end(self):
         if self.paused is not None:self.toggle()
-        self.recording=False;self.stop.set();self.pause.config(state='disabled');self.finish.config(state='disabled');self.status.set('Finishing — please wait…')
+        self.recording=False;self.cancel_stop.config(state='disabled');self.stop.set();self.pause.config(state='disabled');self.finish.config(state='disabled');self.status.set('Finishing — please wait…')
     def poll(self):
         try:
             while True:
@@ -278,9 +285,19 @@ class App(Embedded):
                     if generation!=self.preview_generation or self.busy:continue
                     im=Image.frombytes('RGB',(480,270),data);im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='');self.status.set('Waiting for tape footage' if blue(np.asarray(Image.frombytes('RGB',(480,270),data))[:,60:420]) else 'Ready to digitize')
                 if k=='preview':
-                    data,blank=v; im=Image.frombytes('RGB',(480,270),data); im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='')
-                    if self.recording and self.paused is None:self.status.set('Blue screen — still recording' if blank else 'Digitizing footage…')
-                elif k=='status':self.status.set(v)
+                    data,blank,now,gap=v; im=Image.frombytes('RGB',(480,270),data); im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='')
+                    if self.recording and self.paused is None:
+                        if not blank:
+                            self.seen_picture=True;self.blank_since=None;self.cancel_stop.config(state='disabled');self.status.set('Digitizing footage…')
+                        elif self.seen_picture and not self.auto_cancelled:
+                            if self.blank_since is None or gap>2:self.blank_since=now
+                            remaining=max(0,AUTO_STOP_SECONDS-(now-self.blank_since))
+                            self.cancel_stop.config(state='normal');self.status.set('Blue screen — auto-stop in '+time.strftime('%M:%S',time.gmtime(remaining)))
+                            if remaining<=0:self.end()
+                        else:self.status.set('Blue screen — still recording')
+                elif k=='status':
+                    if v.startswith('Picture delayed'):self.blank_since=None
+                    self.status.set(v)
                 elif k in ('done','error'):
                     self.busy=False;self.recording=False;self.start.config(state='normal');self.settings.config(state='normal');self.pause.config(state='disabled',text='Pause');self.finish.config(state='disabled');self.status.set('Saved successfully' if k=='done' else 'Recording needs attention');(messagebox.showinfo if k=='done' else messagebox.showerror)('Tape Digitizing',v)
                     if k=='done':self.name.set('')
