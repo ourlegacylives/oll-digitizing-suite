@@ -4,7 +4,7 @@ from pathlib import Path
 import os, sys, time, subprocess, threading, queue, shutil
 import updater
 from embedded import silent_black_ranges
-import webbrowser, json
+import webbrowser, json, urllib.request, http.cookiejar, re
 from urllib.parse import urlsplit
 from tkinter import simpledialog
 ROOT=Path(__file__).resolve().parent
@@ -180,7 +180,7 @@ class Suite(tk.Tk):
         super().__init__(); self.title('OLL Digitizing Suite'); self.geometry(f'{min(1120,self.winfo_screenwidth()-50)}x{min(800,self.winfo_screenheight()-90)}'); self.minsize(800,550); self.configure(bg=BG); self.current=None; self.kind=None
         self.folder=Path.home()/('Movies' if sys.platform=='darwin' else 'Videos')/'OLL Digitizing'; self.logo=tk.PhotoImage(file=str(ROOT/'logo.png')).subsample(2); self.iconphoto(True,self.logo)
         self.nav=tk.Frame(self,bg='#1c2754',padx=16,pady=8); self.nav.pack(fill='x'); self.back=self.button(self.nav,'‹ Home',self.home); self.back.pack(side='left'); tk.Label(self.nav,text='OLL Digitizing Suite',bg='#1c2754',fg=WHITE,font=('Segoe UI',16,'bold')).pack(side='left',padx=20); self.button(self.nav,'Open saved files',self.open_folder).pack(side='right')
-        self.body=tk.Frame(self,bg=BG); self.body.pack(fill='both',expand=True); self.protocol('WM_DELETE_WINDOW',self.quit_safe); self.home()
+        self.client_http=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())); self.station_config=updater.ROOT/"station.json"; self.body=tk.Frame(self,bg=BG); self.body.pack(fill='both',expand=True); self.protocol('WM_DELETE_WINDOW',self.quit_safe); self.home()
         self.update_queue=queue.Queue(); self.update_result=None; self.update_exit=False; self.update_checking=False
         self.update_label=tk.Label(self.nav,text='',bg='#1c2754',fg=GOLD,font=('Segoe UI',10)); self.update_label.pack(side='right',padx=10)
         self.update_button=self.button(self.nav,'About',self.show_about); self.update_button.pack(side='right',padx=5)
@@ -259,8 +259,8 @@ class Suite(tk.Tk):
             if self.kind=='tape' and not a.stop_preview():messagebox.showinfo('Please wait','The capture card is disconnecting. Try again shortly.');return False
             if self.kind=='disc' and (a.preview_proc is not None or a.auto_pending or a.live_worker):messagebox.showinfo('Please wait','The disc is being read. Try again shortly.');return False
             if self.kind=='tape':
-                p=Path(a.folder.get());self.folder=p.parent if p.name.casefold()=='tapes' else p
-            elif self.kind=='disc':self.folder=Path(a.dest.get())
+                p=Path(a.folder.get());self.folder=Path.home()/('Movies' if sys.platform=='darwin' else 'Videos')/'OLL Digitizing'
+            elif self.kind=='disc':self.folder=Path.home()/('Movies' if sys.platform=='darwin' else 'Videos')/'OLL Digitizing'
             a.dispose(); self.current=None
         for w in self.body.winfo_children():w.destroy()
         return True
@@ -277,40 +277,57 @@ class Suite(tk.Tk):
             self.tile(tiles,key,title,desc).pack(side='left',padx=9)
         console_row=tk.Frame(center,bg=BG); console_row.pack(pady=(16,0))
         self.button(console_row,'Open Admin Console',self.open_admin_console).pack(side='left',padx=5)
-        tk.Button(console_row,text='Change address',command=self.change_admin_console,bg=BG,fg=GOLD,relief='flat',cursor='hand2').pack(side='left',padx=5)
+        self.button(console_row,'Station setup',self.station_setup).pack(side='left',padx=5)
         tk.Label(center,text='Your memories, preserved.',font=('Segoe UI',11),bg=BG,fg='#8290a8').pack(pady=(25,0))
-    @staticmethod
-    def valid_console_url(url):
-        try:
-            if not isinstance(url,str) or any(c.isspace() or ord(c)<32 for c in url) or '\\' in url:return False
-            parsed=urlsplit(url)
-            return bool(parsed.scheme=='https' and parsed.hostname and parsed.username is None and parsed.password is None and (parsed.port is None or 0<parsed.port<=65535))
-        except ValueError:return False
-    def saved_console_url(self):
-        try:
-            url=json.loads((updater.ROOT/'admin-console.json').read_text(encoding='utf-8')).get('url','')
-            return url if self.valid_console_url(url) else ''
-        except (OSError,ValueError,AttributeError):return ''
-    def change_admin_console(self):
-        config=updater.ROOT/'admin-console.json'
-        initial=self.saved_console_url()
-        while True:
-            url=simpledialog.askstring('Admin Console','Enter the HTTPS address of your OLL Client Management website:',initialvalue=initial,parent=self)
-            if url is None:return None
-            url=url.strip()
-            if not self.valid_console_url(url):
-                messagebox.showerror('Invalid address','Enter a valid HTTPS website address.',parent=self);initial=url;continue
-            try:
-                tmp=config.with_suffix('.tmp');tmp.write_text(json.dumps({'url':url}),encoding='utf-8');os.replace(tmp,config)
-            except OSError as e:
-                messagebox.showerror('Unable to save address',str(e),parent=self);return None
-            return url
+    CONSOLE='https://oll-client-management.onrender.com'
     def open_admin_console(self):
-        url=self.saved_console_url() or self.change_admin_console()
-        if not url:return
+        webbrowser.open(self.CONSOLE)
+    def station(self):
+        try:return json.loads(self.station_config.read_text())
+        except (OSError,ValueError):return {}
+    def station_setup(self):
+        role='Admin' if messagebox.askyesno('Station setup','Is this the admin computer connected to the NAS?',parent=self) else 'Digitizing'
+        root=''
+        if role=='Admin':
+            root=filedialog.askdirectory(title='Select the existing NAS client folder root',parent=self)
+            if not root:return
+        self.station_config.write_text(json.dumps({'role':role,'nas_root':root}))
+    def client_api(self,path,body=None):
+        req=urllib.request.Request(self.CONSOLE+'/api/'+path,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json','X-OLL-Request':'1'})
+        with self.client_http.open(req,timeout=15) as response:return json.load(response)
+    def select_client(self,a,kind):
+        if getattr(a,'busy',False) or (getattr(a,'worker',None) and a.worker.is_alive()):return
         try:
-            if not webbrowser.open(url):messagebox.showinfo('Admin Console',url,parent=self)
-        except (OSError,webbrowser.Error) as e:messagebox.showerror('Unable to open browser',str(e),parent=self)
+            try:clients=self.client_api('digitizing/clients')
+            except urllib.error.HTTPError as e:
+                if e.code!=401:raise
+                email=simpledialog.askstring('Client database','Staff email',parent=self)
+                if not email:return
+                password=simpledialog.askstring('Client database','Password',show='*',parent=self)
+                if not password:return
+                self.client_api('login',{'email':email,'password':password});clients=self.client_api('digitizing/clients')
+        except Exception as e:messagebox.showerror('Client database unavailable',str(e),parent=self);return
+        win=tk.Toplevel(self);win.title('Select client');win.geometry('520x420');win.transient(self);win.grab_set()
+        query=tk.StringVar();tk.Label(win,text='Search clients').pack(pady=8);ttk.Entry(win,textvariable=query).pack(fill='x',padx=12)
+        box=tk.Listbox(win);box.pack(fill='both',expand=True,padx=12,pady=8); visible=[]
+        def draw(*_):
+            visible[:]=[c for c in clients if query.get().casefold() in (c['name']+' '+str(c['id'])).casefold()];box.delete(0,'end')
+            for c in visible:box.insert('end',f"{c['name']}  ·  #{c['id']}  ·  {c['client_status']}")
+        query.trace_add('write',draw);draw()
+        fmt=tk.StringVar(value='Tape' if kind=='tape' else 'Disc');ttk.Combobox(win,textvariable=fmt,state='readonly',values=['VHS','VHS-C','Hi8','Video8','MiniDV','Tape'] if kind=='tape' else ['DVD','CD','Disc']).pack(pady=5)
+        def apply():
+            if not box.curselection():return
+            c=visible[box.curselection()[0]]
+            try:
+                result=self.client_api('digitizing/name',{'id':c['id'],'kind':fmt.get()});safe=re.sub(r'[^\w -]','_',c['name']).strip()[:80] or 'Client'; folder=Path.home()/('Movies' if sys.platform=='darwin' else 'Videos')/'OLL Digitizing'/f"{safe} - {c['id']}"/fmt.get()
+                config=self.station()
+                if config.get('role')=='Admin' and result.get('nas_folder') and messagebox.askyesno('Save location','Save directly into the mapped NAS folder?',parent=win):
+                    root=Path(config['nas_root']); mapped=root/result['nas_folder']
+                    if not root.is_dir() or not mapped.is_dir() or mapped.resolve().parent!=root.resolve():raise ValueError('Mapped NAS folder is unavailable; check the mapping and connection.')
+                    folder=mapped/fmt.get()
+                (a.folder if kind=='tape' else a.dest).set(str(folder));a.name.set(f"{safe}_{fmt.get()}_{result['seq']}");win.destroy()
+            except Exception as e:messagebox.showerror('Unable to select client',str(e),parent=win)
+        ttk.Button(win,text='Use selected client',command=apply).pack(pady=10)
     def tile(self,parent,key,title,desc):
         c=tk.Canvas(parent,width=222,height=222,bg=BG,highlightthickness=0,cursor='hand2',takefocus=True)
         def rounded(x,y,w,h,r,**kw):
@@ -343,7 +360,10 @@ class Suite(tk.Tk):
             if kind=='tape':from tape_digitizer import App
             elif kind=='disc':from disc_ripper import App
             else:App=ProcessApp
-            a=App(self.body);self.current=a;a.pack(fill='both',expand=True);self.back.config(state='normal')
+            a=App(self.body);self.current=a;
+            if kind in ('tape','disc'):
+                self.button(self.body,'Select client',lambda:self.select_client(a,kind)).pack(side='top',pady=4)
+            a.pack(fill='both',expand=True);self.back.config(state='normal')
             if kind=='process':a.folder.set(str(self.folder))
             elif kind=='disc':
                 a.dest.set(str(self.folder));a.name.set(time.strftime('Disc %Y-%m-%d %H-%M-%S'));a.start.config(text='Start Digitizing');a.settings.config(text='Setup (advanced)')

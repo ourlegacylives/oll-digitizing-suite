@@ -4,7 +4,7 @@ A simple tape and disc digitizing application for Our Legacy Lives. Designed for
 
 ## Features
 
-- **Digitize a Tape:** live preview, picture and sound capture, pause/resume and automatic stopping after five minutes of persistent blue screen.
+- **Digitize a Tape:** live preview, picture and sound capture, pause/resume and manual Finish & Save (no automatic stopping).
 - **Digitize a Disc:** DVD and video CD export to MP4, audio CD extraction to 320 kbps MP3, and copying data/photo discs. Kodak PCD files are preserved rather than converted.
 - **Updates:** signed application releases delivered through GitHub, with notifications and installation deferred until the home screen.
 
@@ -38,7 +38,7 @@ Open the desktop shortcut and choose one of the two large tiles. Setup creates a
 
 ### Tapes
 
-Connect the capture card and tape player. On first use, have an administrator select the picture and sound devices in Setup. Check the live preview, choose the destination/name if needed, play the tape and start recording. Use Finish & Save when done. Do not disconnect the equipment during recording. Persistent blue screen triggers automatic stopping after five minutes.
+Connect the capture card and tape player. On first use, have an administrator select the picture and sound devices in Setup. Check the live preview, choose the destination/name if needed, play the tape and start recording. Use Finish & Save when done. Do not disconnect the equipment during recording. Blank screens never stop recording; press Finish & Save manually.
 
 ### Discs
 
@@ -110,4 +110,7 @@ Physical Windows CD extraction and audio byte order, Mac capture and disc hardwa
 On each new installation, select Open Admin Console and enter your organization’s HTTPS website address. The address is stored in admin-console.json in the installation root, outside signed update payloads. Use Change address to edit it later. The console opens in the default browser.
 
 ### Blank-screen cleanup
-Processing and tape export remove extended near-black sections only when at least 10 seconds are also silent (below -45 dB), or when no audio track exists. Short black transitions and audible black sections are retained. Tape auto-stop remains blue-screen-only. Processing uses a new completion log so older files can be checked again; existing outputs are not overwritten.
+Processing and tape export remove extended near-black sections only when at least 10 seconds are also silent (below -45 dB), or when no audio track exists. Short black transitions and audible black sections are retained. Tape recording never stops based on blank-screen detection. Processing uses a new completion log so older files can be checked again; existing outputs are not overwritten.
+
+## Client integration (local phase)
+Deploy the matching Client Management update first. Open Admin Console uses the fixed production URL. Select client in Tape or Disc, sign in with existing staff credentials, choose a format and use the generated unique name. Select again for each recording. Manual naming remains available. Station setup is local, not an authorization mechanism. Admin stations can select an existing NAS root and optionally save directly to an existing mapped folder. Other stations save under Videos (Movies on Mac)/OLL Digitizing. No automatic transfer or cloud upload is implemented yet. Do not remove local files. Credentials are not saved; session cookies are held in memory.

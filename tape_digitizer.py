@@ -8,7 +8,6 @@ from PIL import Image, ImageTk
 ROOT=Path(__file__).resolve().parent
 BG='#101521'; PANEL='#1b2434'; FIELD='#2b384d'; NAVY='#1c2754'; GOLD='#f9b43b'; WHITE='#f5f7fc'; MUTED='#aebbd0'
 CFG=Path.home()/'.oll-tape.json'
-AUTO_STOP=300
 FLAGS=getattr(sp,'CREATE_NO_WINDOW',0)
 def ffmpeg():
     for p in (ROOT/'bin'/('ffmpeg.exe' if os.name=='nt' else 'ffmpeg'),ROOT/('ffmpeg.exe' if os.name=='nt' else 'ffmpeg'),Path('C:/ffmpeg/bin/ffmpeg.exe')):
@@ -58,7 +57,6 @@ def capture(exe,source,raw,stop,events):
                     except OSError: pass
                     return
         threading.Thread(target=watch,daemon=True).start()
-        blue_since=None; seen=False; last_notice=-1
         while True:
             data=p.stdout.read(480*270*3)
             if len(data)!=480*270*3: break
@@ -68,17 +66,6 @@ def capture(exe,source,raw,stop,events):
             cols=np.where(active.mean(axis=0)>.8)[0]; rows=np.where(active.mean(axis=1)>.5)[0]
             crop=frame[rows[0]:rows[-1]+1,cols[0]:cols[-1]+1] if len(cols)>100 and len(rows)>100 else frame
             blank=blue(crop)
-            now=time.monotonic()
-            if blank:
-                if blue_since is None: blue_since=now
-                elapsed=int(now-blue_since)
-                if seen and elapsed>=AUTO_STOP and not stop.is_set():
-                    events.put(('auto_stop',None)); stop.set()
-                elif elapsed!=last_notice:
-                    last_notice=elapsed
-                    events.put(('blank_status',f'Blue screen — auto-save in {max(0,AUTO_STOP-elapsed)//60}:{max(0,AUTO_STOP-elapsed)%60:02d}' if seen else 'Waiting for tape footage'))
-            else:
-                seen=True; blue_since=None; last_notice=-1
             events.put(('preview',(data,blank))) if events.qsize()<4 else None
         code=p.wait()
     if code or not raw.exists() or not stop.is_set():
@@ -257,15 +244,11 @@ class App(Embedded):
                     im=Image.frombytes('RGB',(480,270),data);im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='');self.status.set('Waiting for tape footage' if blue(np.asarray(Image.frombytes('RGB',(480,270),data))[:,60:420]) else 'Ready to digitize')
                 if k=='preview':
                     data,blank=v; im=Image.frombytes('RGB',(480,270),data); im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='')
-                    if self.recording and self.paused is None and not blank:self.status.set('Digitizing footage…')
-                elif k=='blank_status' and self.recording and self.paused is None:self.status.set(v)
-                elif k=='auto_stop':
-                    if self.recording:self.end()
-                    self.status.set('Tape finished — saving automatically…')
+                    if self.recording and self.paused is None:self.status.set('Blue screen — still recording' if blank else 'Digitizing footage…')
                 elif k=='status':self.status.set(v)
                 elif k in ('done','error'):
                     self.busy=False;self.recording=False;self.start.config(state='normal');self.settings.config(state='normal');self.pause.config(state='disabled',text='Pause');self.finish.config(state='disabled');self.status.set('Saved successfully' if k=='done' else 'Recording needs attention');(messagebox.showinfo if k=='done' else messagebox.showerror)('Tape Digitizing',v)
-                    if k=='done':self.name.set(time.strftime('Tape %Y-%m-%d %H-%M'))
+                    if k=='done':self.name.set('')
                     self.restart_preview()
         except queue.Empty:pass
         if self.busy and self.recording:self.clock.set('Elapsed: '+time.strftime('%H:%M:%S',time.gmtime(time.monotonic()-self.started)))
