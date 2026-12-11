@@ -38,11 +38,22 @@ def devices(exe):
                 if m and not m[2].startswith('Capture screen'):target.append(m[1]+' '+m[2])
         return v,a
 
-    p=sp.run([exe,'-hide_banner','-list_devices','true','-f','dshow','-i','dummy'],capture_output=True,text=True,errors='replace',creationflags=FLAGS)
-    v=[]; a=[]
-    for line in p.stderr.splitlines():
+    p=sp.run([exe,'-hide_banner','-list_devices','true','-f','dshow','-i','dummy'],capture_output=True,text=True,errors='replace',creationflags=FLAGS,timeout=15)
+    return parse_dshow(p.stderr)
+
+def parse_dshow(output):
+    v=[]; a=[]; target=None
+    for line in output.splitlines():
+        if 'DirectShow video devices' in line: target=v; continue
+        if 'DirectShow audio devices' in line: target=a; continue
+        if 'Alternative name' in line: continue
         m=re.search(r'"(.+)"\s+\((video|audio)\)',line)
-        if m: (v if m[2]=='video' else a).append(m[1])
+        if m: dest=v if m[2]=='video' else a; name=m[1]
+        else:
+            m=re.search(r'\[dshow @ [^\]]+\]\s+"(.+)"\s*$',line)
+            if not m or target is None: continue
+            dest=target; name=m[1]
+        if name not in dest: dest.append(name)
     return v,a
 
 def capture(exe,source,raw,stop,events):
@@ -207,14 +218,26 @@ class App(Embedded):
     def setup(self):
         if self.busy:return
         if not self.exe: messagebox.showerror('Setup needed','Install FFmpeg using the installation script, then reopen the app.'); return
-        try:v,a=devices(self.exe)
-        except Exception as e:messagebox.showerror('Setup',str(e));return
-        if not v or not a:messagebox.showerror('Connect your equipment','No video or audio capture device found. Connect the capture card and try again.');return
-        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x260'); w.transient(self.root); w.grab_set(); vs=tk.StringVar(value=self.cfg.get('video') if self.cfg.get('video') in v else v[0]); aus=tk.StringVar(value=self.cfg.get('audio') if self.cfg.get('audio') in a else a[0]);
-        for label,var,values in [('Picture source',vs,v),('Sound source',aus,a)]:
-            self.label(w,label).pack(anchor='w',padx=16,pady=(12,2)); ttk.Combobox(w,textvariable=var,values=values,state='readonly').pack(fill='x',padx=16)
-        def save():self.cfg.update(video=vs.get(),audio=aus.get());self.savecfg();w.destroy();self.restart_preview()
-        ttk.Button(w,text='Save setup',command=save).pack(pady=16)
+        if not self.stop_preview():
+            messagebox.showinfo('Capture card','Please wait for the preview to disconnect, then try again.');return
+        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x340'); w.transient(self.root); w.grab_set()
+        vs=tk.StringVar(value=self.cfg.get('video','')); aus=tk.StringVar(value=self.cfg.get('audio','')); boxes=[]
+        for label,var in [('Picture source',vs),('Sound source',aus)]:
+            self.label(w,label).pack(anchor='w',padx=16,pady=(12,2)); box=ttk.Combobox(w,textvariable=var,state='readonly');box.pack(fill='x',padx=16);boxes.append(box)
+        status=tk.StringVar();self.label(w,'',11,MUTED,textvariable=status,wraplength=600).pack(padx=16,pady=10)
+        def refresh():
+            try:v,a=devices(self.exe)
+            except Exception as e:status.set('Device scan failed: '+str(e));return
+            for box,var,values in zip(boxes,(vs,aus),(v,a)):
+                box.config(values=values)
+                if var.get() not in values:var.set(values[0] if len(values)==1 else '')
+            status.set(f'Found {len(v)} picture and {len(a)} sound devices. Select your capture card. Close OBS if devices are missing.')
+        def close():w.destroy();self.restart_preview()
+        def save():
+            if not vs.get() or not aus.get():status.set('Select both picture and sound sources before saving.');return
+            self.cfg.update(video=vs.get(),audio=aus.get());self.savecfg();close()
+        bar=tk.Frame(w,bg=PANEL);bar.pack(pady=8);ttk.Button(bar,text='Refresh devices',command=refresh).pack(side='left',padx=6);ttk.Button(bar,text='Save setup',command=save).pack(side='left',padx=6)
+        w.protocol('WM_DELETE_WINDOW',close);refresh()
     def begin(self):
         if not self.exe or not self.cfg.get('video') or not self.cfg.get('audio'):self.setup();return
         name=self.name.get().strip(); folder=Path(self.folder.get())
