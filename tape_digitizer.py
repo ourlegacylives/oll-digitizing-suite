@@ -20,7 +20,7 @@ def blue(a):
 def capture_input(source, buffer):
     if sys.platform=='darwin':
         return ['-f','avfoundation','-framerate','30','-i',source]
-    return ['-thread_queue_size','512','-f','dshow','-rtbufsize',buffer,'-i',source]
+    return ['-f','dshow','-rtbufsize',buffer,'-i',source]
 
 def source_name(video,audio=None):
     if sys.platform=='darwin':return video.split(' ',1)[0]+':'+(audio.split(' ',1)[0] if audio else 'none')
