@@ -20,7 +20,7 @@ def blue(a):
 def capture_input(source, buffer):
     if sys.platform=='darwin':
         return ['-f','avfoundation','-framerate','30','-i',source]
-    return ['-f','dshow','-rtbufsize',buffer,'-i',source]
+    return ['-thread_queue_size','512','-f','dshow','-rtbufsize',buffer,'-i',source]
 
 def source_name(video,audio=None):
     if sys.platform=='darwin':return video.split(' ',1)[0]+':'+(audio.split(' ',1)[0] if audio else 'none')
@@ -47,26 +47,35 @@ def devices(exe):
 
 def capture(exe,source,raw,stop,events):
     # FFmpeg writes a recoverable Matroska master while sending a small preview to stdout.
-    cmd=[exe,'-hide_banner','-loglevel','warning','-y',*capture_input(source,'256M'),'-map','0:v:0','-map','0:a:0','-c:v','libx264','-preset','ultrafast','-crf','16','-pix_fmt','yuv420p','-af','aresample=async=1000:first_pts=0','-c:a','aac','-b:a','256k','-ar','48000',str(raw),'-map','0:v:0','-vf','fps=25,scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2','-an','-pix_fmt','rgb24','-f','rawvideo','pipe:1']
+    cmd=[exe,'-hide_banner','-loglevel','warning','-y',*capture_input(source,'512M'),'-map','0:v:0','-map','0:a:0','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-crf','16','-pix_fmt','yuv420p','-af','aresample=async=1000:first_pts=0','-c:a','aac','-b:a','256k','-ar','48000',str(raw),'-map','0:v:0','-vf','fps=10,scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2','-an','-pix_fmt','rgb24','-c:v','rawvideo','-threads','1','-f','fifo','-fifo_format','rawvideo','-queue_size','3','-drop_pkts_on_overflow','1','pipe:1']
     with open(raw.with_suffix('.log'),'wb') as log:
         p=sp.Popen(cmd,stdin=sp.PIPE,stdout=sp.PIPE,stderr=log,creationflags=FLAGS)
+        last_frame=[time.monotonic()]
         def watch():
+            warned=False
             while p.poll() is None:
-                if stop.wait(.1):
+                if stop.wait(.5):
                     try: p.stdin.write(b'q\n'); p.stdin.flush()
                     except OSError: pass
+                    try: p.wait(timeout=25)
+                    except sp.TimeoutExpired:
+                        p.kill()
                     return
+                stalled=time.monotonic()-last_frame[0]>12
+                if stalled and not warned:
+                    events.put(('status','Picture delayed — waiting for capture signal. Recording has not been stopped.'))
+                warned=stalled
         threading.Thread(target=watch,daemon=True).start()
         while True:
             data=p.stdout.read(480*270*3)
             if len(data)!=480*270*3: break
+            last_frame[0]=time.monotonic()
+            if events.qsize()>=4: continue
             frame=np.frombuffer(data,dtype=np.uint8).reshape(270,480,3)
-            # Remove only black padding at the edges of the preview.
             active=(frame.max(axis=2)>35)
             cols=np.where(active.mean(axis=0)>.8)[0]; rows=np.where(active.mean(axis=1)>.5)[0]
             crop=frame[rows[0]:rows[-1]+1,cols[0]:cols[-1]+1] if len(cols)>100 and len(rows)>100 else frame
-            blank=blue(crop)
-            events.put(('preview',(data,blank))) if events.qsize()<4 else None
+            events.put(('preview',(data,blue(crop))))
         code=p.wait()
     if code or not raw.exists() or not stop.is_set():
         detail=raw.with_suffix('.log').read_text(errors='replace')[-3500:]
