@@ -1,0 +1,1 @@
+(()=>{document.documentElement.dataset.theme='dark';window.setSprocketTheme=()=>{document.documentElement.dataset.theme='dark'};window.getSprocketTheme=()=> 'dark';try{localStorage.setItem('sprocket-theme','dark')}catch{}})();
