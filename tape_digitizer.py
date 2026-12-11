@@ -64,6 +64,7 @@ def capture(exe,source,raw,stop,events):
     with open(raw.with_suffix('.log'),'wb') as log:
         p=sp.Popen(cmd,stdin=sp.PIPE,stdout=sp.PIPE,stderr=log,creationflags=FLAGS)
         last_frame=[time.monotonic()]
+        stalled_flag=threading.Event()
         def watch():
             warned=False
             while p.poll() is None:
@@ -75,9 +76,14 @@ def capture(exe,source,raw,stop,events):
                         p.kill()
                     return
                 stalled=time.monotonic()-last_frame[0]>12
-                if stalled and not warned:
-                    events.put(('status','Picture delayed — waiting for capture signal. Recording has not been stopped.'))
-                warned=stalled
+                if stalled:
+                    stalled_flag.set()
+                    events.put(('reconnecting','Capture interrupted — saving segment and reconnecting…'))
+                    try: p.stdin.write(b'q\n'); p.stdin.flush()
+                    except OSError: pass
+                    try: p.wait(timeout=8)
+                    except sp.TimeoutExpired: p.kill()
+                    return
         threading.Thread(target=watch,daemon=True).start()
         while True:
             data=p.stdout.read(480*270*3)
@@ -92,7 +98,7 @@ def capture(exe,source,raw,stop,events):
             crop=frame[rows[0]:rows[-1]+1,cols[0]:cols[-1]+1] if len(cols)>100 and len(rows)>100 else frame
             events.put(('preview',(data,blue(crop),now,gap)))
         code=p.wait()
-    if code or not raw.exists() or not stop.is_set():
+    if stalled_flag.is_set() or code or not raw.exists() or not stop.is_set():
         detail=raw.with_suffix('.log').read_text(errors='replace')[-3500:]
         raise RuntimeError('Capture stopped unexpectedly. Check that OBS is closed and the selected picture and sound sources are correct.\n\nTechnical details:\n'+detail)
 
@@ -150,6 +156,51 @@ def export(exe,raw,out,pauses,events):
     if out.exists(): raise RuntimeError('A file with this name already exists. Recovery files were kept.')
     temp.rename(out)
     for p in parts+[listing]: p.unlink(missing_ok=True)
+
+def recover_recording(exe,source,raw,out,stop,events,pauses,started):
+    segments=[]; interruptions=0; attempt=0
+    while not stop.is_set():
+        part=raw.with_name(f'{raw.stem}-{attempt:04d}.mkv'); attempt+=1
+        offset=time.monotonic()-started
+        try:
+            capture(exe,source,part,stop,events)
+        except Exception as exc:
+            interruptions+=1
+            events.put(('reconnecting','Reconnect capture card — unplug and plug it back in if needed. Retrying automatically…'))
+            with open(raw.with_suffix('.interruptions.txt'),'a',encoding='utf-8') as log:
+                log.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} — {exc}\n')
+        if part.exists() and part.stat().st_size>0:
+            segments.append((part,offset,time.monotonic()-started))
+        if not stop.is_set(): stop.wait(3)
+    if not segments: raise RuntimeError('No recording was captured. Check the capture card.')
+    outputs=[]
+    for i,(part,offset,end) in enumerate(segments):
+        events.put(('status',f'Checking recovered segment {i+1} of {len(segments)}…'))
+        local=[(max(0,a-offset),min(end,b)-offset) for a,b in pauses if b>offset and a<end]
+        target=part.with_suffix('.mp4')
+        try: export(exe,part,target,local,events)
+        except RuntimeError as exc:
+            if str(exc).startswith('No usable footage found'): continue
+            raise
+        outputs.append(target)
+    if not outputs: raise RuntimeError('No usable footage found. Original segments were retained.')
+    listing=raw.with_suffix('.join.txt'); listing.write_text(''.join(f"file '{p.name}'\n" for p in outputs),encoding='utf-8')
+    temp=out.with_name(out.stem+'.'+uuid.uuid4().hex+'.partial.mp4')
+    # Normalize recovered clips before joining; capture formats can change after reconnect.
+    normalized=[]
+    for p in (outputs if len(outputs)>1 else []):
+        n=p.with_name(p.stem+'-normalized.mp4')
+        sp.run([exe,'-v','error','-y','-i',str(p),'-vf','scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30','-c:v','libx264','-preset','veryfast','-crf','18','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2',str(n)],check=True,creationflags=FLAGS,capture_output=True)
+        normalized.append(n)
+    if len(outputs)==1:
+        shutil.copyfile(outputs[0],temp)
+    else:
+        listing.write_text(''.join(f"file '{p.name}'\n" for p in normalized),encoding='utf-8')
+        sp.run([exe,'-v','error','-f','concat','-safe','0','-i',str(listing),'-c','copy','-movflags','+faststart',str(temp)],check=True,creationflags=FLAGS,capture_output=True)
+    if out.exists(): raise RuntimeError('Destination already exists; recovery files retained.')
+    temp.rename(out)
+    for p in outputs+normalized+[listing]: p.unlink(missing_ok=True)
+    return interruptions
 
 from embedded import Embedded
 class App(Embedded):
@@ -260,7 +311,7 @@ class App(Embedded):
         self.blank_since=None;self.seen_picture=False;self.auto_cancelled=False;self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg['video'],self.cfg['audio'])
         def work():
             try:
-                capture(self.exe,source,raw,self.stop,self.events);self.events.put(('status','Checking for blank screens…'));export(self.exe,raw,out,list(self.pauses),self.events);self.events.put(('done',str(out)))
+                interruptions=recover_recording(self.exe,source,raw,out,self.stop,self.events,self.pauses,self.started);self.events.put(('done',str(out)+(f'\n\nCapture interruptions: {interruptions}. Review for missing footage. Original segments retained.' if interruptions else '')))
             except Exception as e:self.events.put(('error',str(e)+'\nRecovery location: '+str(raw.parent)))
         threading.Thread(target=work,daemon=True).start()
     def cancel_auto(self):
@@ -295,6 +346,8 @@ class App(Embedded):
                             self.cancel_stop.config(state='normal');self.status.set('Blue screen — auto-stop in '+time.strftime('%M:%S',time.gmtime(remaining)))
                             if remaining<=0:self.end()
                         else:self.status.set('Blue screen — still recording')
+                elif k=='reconnecting':
+                    self.blank_since=None;self.cancel_stop.config(state='disabled');self.status.set(v);self.preview.config(image='',text='Waiting for capture card…')
                 elif k=='status':
                     if v.startswith('Picture delayed'):self.blank_since=None
                     self.status.set(v)
