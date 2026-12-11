@@ -153,7 +153,7 @@ class App(Embedded):
         super().__init__(master); self.title('OLL Tape Digitizing'); self.geometry(f'{min(1000,self.winfo_screenwidth()-80)}x{min(650,self.winfo_screenheight()-110)}'); self.minsize(640,420); self.configure(bg=BG)
         try: self.cfg=json.loads(CFG.read_text())
         except Exception: self.cfg={}
-        self.events=queue.Queue(); self.busy=False; self.paused=None; self.pauses=[]; self.stop=threading.Event(); self.exe=ffmpeg(); self.photo=None; self.recording=False; self.preview_stop=None; self.preview_thread=None; self.preview_generation=0
+        self.events=queue.Queue(); self.busy=False; self.paused=None; self.pauses=[]; self.stop=threading.Event(); self.exe=ffmpeg(); self.photo=None; self.recording=False; self.preview_stop=None; self.preview_thread=None; self.preview_generation=0; self.preview_detail=""
         s=ttk.Style(self); s.theme_use('clam'); s.configure('TButton',background=FIELD,foreground=WHITE,padding=(12,9),font=('Segoe UI',12)); s.configure('Gold.TButton',background=GOLD,foreground=BG,font=('Segoe UI',15,'bold'),padding=(12,10)); s.map('Gold.TButton',background=[('disabled','#766343'),('active','#ffd078')]); s.map('TButton',background=[('disabled','#293344'),('active','#40516b')],foreground=[('disabled','#9ba9bd'),('active',WHITE),('!disabled',WHITE)]); s.map('Gold.TButton',foreground=[('disabled','#d1c6b2'),('!disabled',BG)]); s.configure('TEntry',fieldbackground=FIELD,foreground=WHITE,insertcolor=WHITE,padding=9); s.configure('TCombobox',padding=8)
         h=tk.Frame(self,bg=NAVY,padx=18,pady=6); h.pack(fill='x'); self.logo=tk.PhotoImage(file=str(ROOT/'logo.png')).subsample(2); self.iconphoto(True,self.logo); tk.Label(h,image=self.logo,bg=NAVY).pack(side='left'); t=tk.Frame(h,bg=NAVY); t.pack(side='left',padx=15); self.label(t,'OUR LEGACY LIVES',11,GOLD,NAVY).pack(anchor='w'); self.label(t,'Tape Digitizing',26,WHITE,NAVY).pack(anchor='w')
         body=tk.Frame(self,bg=BG,padx=16,pady=8); body.pack(fill='both',expand=True)
@@ -181,11 +181,11 @@ class App(Embedded):
             try:
                 import tempfile
                 with tempfile.TemporaryFile() as log:
-                    proc=sp.Popen([exe,'-hide_banner','-loglevel','warning',*capture_input(source,'128M'),'-an','-vf','fps=25,scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2','-pix_fmt','rgb24','-f','rawvideo','pipe:1'],stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=log,creationflags=FLAGS)
+                    proc=sp.Popen([exe,'-hide_banner','-loglevel','warning',*(['-f','dshow','-rtbufsize','128M','-i',source] if sys.platform!='darwin' else capture_input(source,'128M')),'-an','-vf','fps=25,scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2','-pix_fmt','rgb24','-f','rawvideo','pipe:1'],stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=log,creationflags=FLAGS)
                     last_frame=[time.monotonic()]
                     def watch():
                         while not stop.wait(.5) and proc.poll() is None:
-                            if time.monotonic()-last_frame[0]>12:break
+                            if time.monotonic()-last_frame[0]>30:break
                         if proc.poll() is None:proc.kill()
                     threading.Thread(target=watch,daemon=True).start()
                     while not stop.is_set():
@@ -220,7 +220,7 @@ class App(Embedded):
         if not self.exe: messagebox.showerror('Setup needed','Install FFmpeg using the installation script, then reopen the app.'); return
         if not self.stop_preview():
             messagebox.showinfo('Capture card','Please wait for the preview to disconnect, then try again.');return
-        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x340'); w.transient(self.root); w.grab_set()
+        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x420'); w.transient(self); w.grab_set()
         vs=tk.StringVar(value=self.cfg.get('video','')); aus=tk.StringVar(value=self.cfg.get('audio','')); boxes=[]
         for label,var in [('Picture source',vs),('Sound source',aus)]:
             self.label(w,label).pack(anchor='w',padx=16,pady=(12,2)); box=ttk.Combobox(w,textvariable=var,state='readonly');box.pack(fill='x',padx=16);boxes.append(box)
@@ -237,6 +237,9 @@ class App(Embedded):
             if not vs.get() or not aus.get():status.set('Select both picture and sound sources before saving.');return
             self.cfg.update(video=vs.get(),audio=aus.get());self.savecfg();close()
         bar=tk.Frame(w,bg=PANEL);bar.pack(pady=8);ttk.Button(bar,text='Refresh devices',command=refresh).pack(side='left',padx=6);ttk.Button(bar,text='Save setup',command=save).pack(side='left',padx=6)
+        def details():
+            messagebox.showinfo('Capture diagnostics',self.preview_detail or 'No preview error has been recorded yet.',parent=w)
+        ttk.Button(w,text='View capture error',command=details).pack(pady=5)
         w.protocol('WM_DELETE_WINDOW',close);refresh()
     def begin(self):
         if not self.exe or not self.cfg.get('video') or not self.cfg.get('audio'):self.setup();return
@@ -269,7 +272,7 @@ class App(Embedded):
                 if k=='preview_error':
                     generation,detail=v
                     if generation==self.preview_generation and not self.busy:
-                        self.status.set('Reconnecting picture automatically…');self.preview.config(image='',text='Check capture card connection');self.after(3000,lambda g=generation: self.restart_preview() if g==self.preview_generation and not self.busy else None)
+                        self.preview_detail=detail or 'No video frames received within 30 seconds. FFmpeg returned no error text.';self.status.set('Picture unavailable — Setup → View capture error');self.preview.config(image='',text='Waiting for picture — retrying…');self.after(3000,lambda g=generation: self.restart_preview() if g==self.preview_generation and not self.busy else None)
                 if k=='idle_preview':
                     generation,data=v
                     if generation!=self.preview_generation or self.busy:continue
