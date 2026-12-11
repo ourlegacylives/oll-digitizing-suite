@@ -1,0 +1,23 @@
+import {notify} from './mail.mjs';
+import {randomBytes} from 'node:crypto';
+const json=(v,status=200)=>Response.json(v,{status});
+const clean=(v,n)=>String(v??'').trim().slice(0,n);
+export async function network(req,s,me,env,ctx){
+ const m=req.method;
+ if(m==='GET'){
+ const [profile]=await s`SELECT discoverable,location,skills FROM sp_network_profiles WHERE email=${me.email}`;
+ const [card]=await s`SELECT published FROM sp_cards WHERE email=${me.email} AND workspace=${me.workspace}`;
+ const jobs=await s`SELECT j.id,j.title,j.location,j.kind,j.pay,j.description,j.created_at,j.poster,j.email=${me.email} AS mine, EXISTS(SELECT 1 FROM sp_network_applications a WHERE a.job=j.id AND a.email=${me.email}) AS applied FROM sp_network_jobs j JOIN sp_users u ON u.email=j.email WHERE j.open AND u.active ORDER BY j.created_at DESC LIMIT 200`;
+ const creators=await s`SELECT c.id,c.details->>'name' AS name,c.details->>'title' AS title,n.location,n.skills FROM sp_network_profiles n JOIN sp_cards c ON c.email=n.email JOIN sp_users u ON u.email=n.email AND u.workspace=c.workspace WHERE n.discoverable AND c.published AND u.active ORDER BY c.details->>'name' LIMIT 200`;
+ const applicants=await s`SELECT j.id AS job,j.title,c.id AS card,c.details->>'name' AS name FROM sp_network_applications a JOIN sp_network_jobs j ON j.id=a.job JOIN sp_cards c ON c.email=a.email JOIN sp_users u ON u.email=a.email AND u.workspace=c.workspace WHERE j.email=${me.email} AND j.open AND c.published AND u.active LIMIT 200`;
+ return json({profile:profile||{},published:!!card?.published,jobs,creators,applicants,type:me.account_type,purposes:me.purposes||[me.account_type]});
+ }
+ if(m!=='POST')return json({},405);
+ const raw=await req.text();if(raw.length>16000)return json({error:'Request too large'},413);const b=JSON.parse(raw);
+ if(b.action==='profile'){if(b.discoverable===true){const [c]=await s`SELECT id FROM sp_cards WHERE email=${me.email} AND workspace=${me.workspace} AND published`;if(!c)return json({error:'Publish your business card first.'},400)}await s`INSERT INTO sp_network_profiles(email,discoverable,location,skills) VALUES(${me.email},${b.discoverable===true},${clean(b.location,120)},${clean(b.skills,300)}) ON CONFLICT(email) DO UPDATE SET discoverable=excluded.discoverable,location=excluded.location,skills=excluded.skills`;return json({ok:true})}
+ if(b.action==='type'){const purposes=Array.isArray(b.purposes)?[...new Set(b.purposes)]:[b.type];if(!purposes.length||purposes.some(x=>!['creator','individual','company'].includes(x)))return json({error:'Select at least one preference.'},400);const type=purposes.includes('company')?'company':purposes.includes('creator')?'creator':'individual';await s`UPDATE sp_users SET account_type=${type},purposes=ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(purposes)}::jsonb)) WHERE email=${me.email}`;return json({ok:true})}
+ if(b.action==='post'){const title=clean(b.title,120),location=clean(b.location,120),description=clean(b.description,4000),pay=clean(b.pay,120),kind=clean(b.kind,30);if(!title||!location||!description||!pay||!['Freelance','Full-time','Part-time','Collaboration','Internship'].includes(kind))return json({error:'Complete all listing details.'},400);const poster=me.account_type==='company'&&me.role!=='member'?me.workspace_name:me.name;await s`INSERT INTO sp_network_jobs(id,email,title,location,kind,pay,description,poster) VALUES(${randomBytes(32).toString('hex')},${me.email},${title},${location},${kind},${pay},${description},${poster})`;return json({ok:true})}
+ if(b.action==='close'){await s`UPDATE sp_network_jobs SET open=false WHERE id=${clean(b.id,64)} AND email=${me.email}`;return json({ok:true})}
+ if(b.action==='apply'){const rows=await s`INSERT INTO sp_network_applications(job,email) SELECT j.id,${me.email} FROM sp_network_jobs j JOIN sp_users u ON u.email=j.email WHERE j.id=${clean(b.id,64)} AND j.open AND j.email<>${me.email} AND u.active AND EXISTS(SELECT 1 FROM sp_cards WHERE email=${me.email} AND workspace=${me.workspace} AND published) ON CONFLICT DO NOTHING RETURNING job`;if(rows.length){try{const [job]=await s`SELECT j.title,u.email,u.name FROM sp_network_jobs j JOIN sp_users u ON u.email=j.email WHERE j.id=${rows[0].job}`;if(job){notify(env,ctx,'application',job.email,job.name,job.title);notify(env,ctx,'receipt',me.email,me.name,job.title);}}catch{console.error('Application notification lookup failed');}}return rows.length?json({ok:true}):json({error:'Publish your business card first, or check whether this listing is still open or already applied to.'},400)}
+ return json({},400);
+}
