@@ -3,6 +3,7 @@ from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 import subprocess as sp, threading, queue, shutil, re, os, json, time, uuid, sys
 import numpy as np
+from embedded import silent_black_ranges
 from PIL import Image, ImageTk
 ROOT=Path(__file__).resolve().parent
 BG='#101521'; PANEL='#1b2434'; FIELD='#2b384d'; NAVY='#1c2754'; GOLD='#f9b43b'; WHITE='#f5f7fc'; MUTED='#aebbd0'
@@ -110,6 +111,8 @@ def intervals(raw,pauses,events):
             if proc.wait()!=0:
                 log.seek(0); raise RuntimeError('Could not analyze recording: '+log.read().decode(errors='replace')[-2000:])
         if start is not None and end-start>=.6: runs.append((start,end))
+    events.put(('status','Checking extended black screens and audio…'))
+    runs.extend((max(0,a+.2),min(end,b-.2)) for a,b in silent_black_ranges(raw,exe))
     cuts=sorted(runs+[(max(0,a),min(end,b)) for a,b in pauses]); keep=[]; pos=0
     for a,b in cuts:
         if b<=pos: continue
@@ -231,7 +234,7 @@ class App(Embedded):
         self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg['video'],self.cfg['audio'])
         def work():
             try:
-                capture(self.exe,source,raw,self.stop,self.events);self.events.put(('status','Checking for blank blue screens…'));export(self.exe,raw,out,list(self.pauses),self.events);self.events.put(('done',str(out)))
+                capture(self.exe,source,raw,self.stop,self.events);self.events.put(('status','Checking for blank screens…'));export(self.exe,raw,out,list(self.pauses),self.events);self.events.put(('done',str(out)))
             except Exception as e:self.events.put(('error',str(e)+'\nRecovery location: '+str(raw.parent)))
         threading.Thread(target=work,daemon=True).start()
     def toggle(self):

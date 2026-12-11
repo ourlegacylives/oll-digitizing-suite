@@ -108,3 +108,6 @@ Physical Windows CD extraction and audio byte order, Mac capture and disc hardwa
 
 ### Admin Console setup
 On each new installation, select Open Admin Console and enter your organization’s HTTPS website address. The address is stored in admin-console.json in the installation root, outside signed update payloads. Use Change address to edit it later. The console opens in the default browser.
+
+### Blank-screen cleanup
+Processing and tape export remove extended near-black sections only when at least 10 seconds are also silent (below -45 dB), or when no audio track exists. Short black transitions and audible black sections are retained. Tape auto-stop remains blue-screen-only. Processing uses a new completion log so older files can be checked again; existing outputs are not overwritten.

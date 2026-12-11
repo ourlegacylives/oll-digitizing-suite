@@ -3,6 +3,7 @@ from tkinter import messagebox, filedialog, ttk
 from pathlib import Path
 import os, sys, time, subprocess, threading, queue, shutil
 import updater
+from embedded import silent_black_ranges
 import webbrowser, json
 from urllib.parse import urlsplit
 from tkinter import simpledialog
@@ -16,10 +17,10 @@ class NavButton(tk.Canvas):
         self.font=Font(root=parent,family='Segoe UI',size=14,weight='bold')
         w=self.font.measure(text)+34; h=self.font.metrics('linespace')+20
         super().__init__(parent,width=w,height=h,bg='#1c2754',highlightthickness=0,takefocus=True,cursor='hand2')
-        self.command=command; self.enabled=True; self.hover=False; self.focused=False
+        self.command=command; self.primary=text=='Start processing'; self.enabled=True; self.hover=False; self.focused=False
         self.panel=self.create_polygon(8,1,w-8,1,w-1,1,w-1,8,w-1,h-8,w-1,h-1,w-8,h-1,8,h-1,1,h-1,1,h-8,1,8,1,1,smooth=True,splinesteps=20,fill='#303d59',outline='#526381')
         self.label=self.create_text(w/2,h/2,text=text,font=self.font,fill=WHITE)
-        self.bind('<Enter>',lambda e:self.set_hover(True)); self.bind('<Leave>',lambda e:self.set_hover(False))
+        self.paint(); self.bind('<Enter>',lambda e:self.set_hover(True)); self.bind('<Leave>',lambda e:self.set_hover(False))
         self.bind('<FocusIn>',lambda e:self.set_focus(True)); self.bind('<FocusOut>',lambda e:self.set_focus(False))
         self.bind('<Button-1>',self.activate); self.bind('<Return>',self.activate); self.bind('<space>',self.activate)
     def activate(self,event=None):
@@ -32,6 +33,9 @@ class NavButton(tk.Canvas):
         active=self.enabled and (self.hover or self.focused)
         self.itemconfigure(self.panel,fill='#435575' if active else '#303d59' if self.enabled else '#222d4b',outline=GOLD if active else '#526381' if self.enabled else '#303d59')
         self.itemconfigure(self.label,fill=WHITE if self.enabled else '#aebbd0')
+        if self.primary and self.enabled:
+            self.itemconfigure(self.panel,fill='#ffd080' if active else GOLD,outline=GOLD)
+            self.itemconfigure(self.label,fill=BG)
     def config(self,**kw):
         if 'state' in kw:
             self.enabled=kw.pop('state')!='disabled'
@@ -41,8 +45,8 @@ class NavButton(tk.Canvas):
     configure=config
 
 
-# Conservative solid-blue detection; black and ordinary blue scenery are retained.
-def blue_ranges(path, progress=lambda x:None):
+# Detect solid blue and sustained silent black sections.
+def blue_ranges(path, progress=lambda x:None, phase=lambda x:None):
     import json
     info=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(path)]))
     duration=float(info['format']['duration']); audio=any(s['codec_type']=='audio' for s in info['streams'])
@@ -64,6 +68,10 @@ def blue_ranges(path, progress=lambda x:None):
         if start is not None and i-start>=15:runs.append((start/5,duration))
     finally:
         if p.poll() is None:p.kill();p.wait()
+    progress(100)
+    phase("Checking extended black screens and audio…")
+    progress(0)
+    runs=sorted(runs+silent_black_ranges(path,progress=progress,duration=duration))
     keep=[]; pos=0
     for a,b in runs:
         # Retain a small safety margin at transitions to avoid cutting real footage.
@@ -78,20 +86,21 @@ class ProcessApp(tk.Frame):
     def __init__(self,parent):
         super().__init__(parent,bg=BG); self.busy=False; self.worker=None; self.events=queue.Queue(); self.folder=tk.StringVar(); self.status=tk.StringVar(value='Choose a folder of videos.'); self.after_id=None
         p=tk.Frame(self,bg=BG,padx=24,pady=14);p.pack(fill='both',expand=True)
+        tk.Label(p,text='VIDEO WORKSPACE',bg=BG,fg=GOLD,font=('Segoe UI',9,'bold')).pack(anchor='w')
         tk.Label(p,text='Process videos',bg=BG,fg=WHITE,font=('Segoe UI',24,'bold')).pack(anchor='w')
-        tk.Label(p,text='Remove blue capture screens • Keep black screens and original files',bg=BG,fg='#aebbd0',font=('Segoe UI',11)).pack(anchor='w',pady=(2,12))
-        panel=tk.Frame(p,bg='#1b2434',padx=14,pady=10);panel.pack(fill='x')
+        tk.Label(p,text='Remove blank screens • Original recordings stay untouched',bg=BG,fg='#aebbd0',font=('Segoe UI',11)).pack(anchor='w',pady=(2,12))
+        panel=tk.Frame(p,bg='#1b2434',padx=18,pady=12,highlightbackground='#344158',highlightthickness=1);panel.pack(fill='x')
         tk.Label(panel,text='SOURCE FOLDER',bg='#1b2434',fg='#aebbd0',font=('Segoe UI',10,'bold')).pack(anchor='w')
         row=tk.Frame(panel,bg='#1b2434');row.pack(fill='x',pady=(4,0));tk.Entry(row,textvariable=self.folder,font=('Segoe UI',11),bg='#101521',fg=WHITE,insertbackground=WHITE,relief='flat').pack(side='left',fill='x',expand=True,ipady=8);self.choose_btn=NavButton(row,'Browse',self.choose);self.choose_btn.pack(side='left',padx=(8,0))
         row=tk.Frame(p,bg=BG);row.pack(fill='x',pady=8);self.start=NavButton(row,'Start processing',self.run);self.start.pack(side='left');tk.Label(row,text='Output: Processed subfolder',bg=BG,fg='#aebbd0').pack(side='left',padx=12)
-        panel=tk.Frame(p,bg='#1b2434',padx=14,pady=10);panel.pack(fill='x')
-        self.phase=tk.StringVar(value='Ready');self.detail=tk.StringVar(value='Waiting for videos');self.overall=tk.StringVar(value='0%');self.file_pct=tk.StringVar(value='0%')
+        panel=tk.Frame(p,bg='#1b2434',padx=18,pady=12,highlightbackground='#344158',highlightthickness=1);panel.pack(fill='x')
+        tk.Label(panel,text='PROCESSING PROGRESS',bg='#1b2434',fg='#aebbd0',font=('Segoe UI',9,'bold')).pack(anchor='w',pady=(0,6));self.phase=tk.StringVar(value='Ready');self.detail=tk.StringVar(value='Waiting for videos');self.overall=tk.StringVar(value='0%');self.file_pct=tk.StringVar(value='0%')
         def meter(label,var):
             r=tk.Frame(panel,bg='#1b2434');r.pack(fill='x');tk.Label(r,text=label,bg='#1b2434',fg=WHITE,font=('Segoe UI',11,'bold')).pack(side='left');tk.Label(r,textvariable=var,bg='#1b2434',fg=GOLD,font=('Segoe UI',11,'bold')).pack(side='right');bar=ttk.Progressbar(panel,mode='determinate',style='OLL.Horizontal.TProgressbar');bar.pack(fill='x',pady=(3,8));return bar
         self.bar=meter('Overall batch',self.overall);self.file_bar=meter('Current stage',self.file_pct)
         tk.Label(panel,textvariable=self.status,bg='#1b2434',fg=GOLD,anchor='w',wraplength=700,justify='left').pack(fill='x')
         tk.Label(p,text='Activity & completed files',bg=BG,fg=WHITE,font=('Segoe UI',12,'bold')).pack(anchor='w',pady=(10,4))
-        logrow=tk.Frame(p,bg=BG);logrow.pack(fill='both',expand=True);scroll=ttk.Scrollbar(logrow);scroll.pack(side='right',fill='y');self.log=tk.Text(logrow,bg='#1b2434',fg=WHITE,relief='flat',height=4,state='disabled',padx=10,pady=6,yscrollcommand=scroll.set);self.log.pack(fill='both',expand=True);scroll.config(command=self.log.yview)
+        logrow=tk.Frame(p,bg=BG);logrow.pack(fill='both',expand=True);scroll=ttk.Scrollbar(logrow);scroll.pack(side='right',fill='y');self.log=tk.Text(logrow,bg='#1b2434',fg=WHITE,relief='flat',height=4,state='disabled',padx=10,pady=6,yscrollcommand=scroll.set);self.log.pack(fill='both',expand=True);self.log.tag_configure('ok',foreground='#8ed5ad');self.log.tag_configure('error',foreground='#ff9999');self.log.tag_configure('skip',foreground='#aebbd0');scroll.config(command=self.log.yview)
         self.poll()
     def choose(self):
         if self.busy:return
@@ -107,7 +116,7 @@ class ProcessApp(tk.Frame):
         import json, hashlib
         counts={'processed':0,'skipped':0,'unchanged':0,'failed':0}
         try:
-            out=p/'Processed';out.mkdir(exist_ok=True); log=out/'.oll-blue-completed.json'
+            out=p/'Processed';out.mkdir(exist_ok=True); log=out/'.oll-blank-v2-completed.json'
             try:history=json.loads(log.read_text())
             except (OSError,ValueError):history={}
             files=sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in {'.mp4','.mov','.avi','.mkv','.m4v','.mpg','.mpeg','.wmv'})
@@ -116,11 +125,12 @@ class ProcessApp(tk.Frame):
                 try:
                     st=f.stat(); sig=f'{st.st_size}:{st.st_mtime_ns}'; old=history.get(f.name,{})
                     if old.get('sig')==sig and (not old.get('output') or (out/old['output']).is_file()):counts['skipped']+=1;self.events.put(('log','Skipped · '+f.name));continue
-                    runs,keep,audio=blue_ranges(f,lambda v:self.events.put(('file',v)))
-                    if not runs:counts['unchanged']+=1;entry={'sig':sig,'output':None};self.events.put(('log','No blue screen · '+f.name))
-                    elif not keep:raise RuntimeError('Entire video appears blue; original retained')
+                    runs,keep,audio=blue_ranges(f,lambda v:self.events.put(('file',v)),lambda v:self.events.put(('status',f'{i+1} of {len(files)} · {v} {f.name}')))
+                    self.events.put(('file',100))
+                    if not runs:counts['unchanged']+=1;entry={'sig':sig,'output':None};self.events.put(('log','No blank sections · '+f.name))
+                    elif not keep:raise RuntimeError('Entire video appears blank; original retained')
                     else:
-                        self.events.put(('status',f'{i+1} of {len(files)} · Removing blue screen from {f.name}'))
+                        self.events.put(('status',f'{i+1} of {len(files)} · Removing blank sections from {f.name}'))
                         target=out/(f.stem+'-'+f.suffix[1:].lower()+'-processed.mp4'); n=2
                         while target.exists():target=out/(f.stem+f'-processed-{n}.mp4');n+=1
                         tmp=target.with_suffix('.partial.mp4'); filters=[]; labels=[]
@@ -158,7 +168,7 @@ class ProcessApp(tk.Frame):
                 if k=='status':self.status.set(v)
                 elif k=='progress':self.bar['value']=v;self.overall.set(f'{v:.0f}%')
                 elif k=='file':self.file_bar['value']=v;self.file_pct.set(f'{v:.0f}%')
-                elif k=='log':self.log.config(state='normal');self.log.insert('end',v+'\n');self.log.see('end');self.log.config(state='disabled')
+                elif k=='log':self.log.config(state='normal');self.log.insert('end',v+'\n','error' if v.startswith('Not processed') else 'skip' if v.startswith('Skipped') else 'ok');self.log.see('end');self.log.config(state='disabled')
                 elif k=='done':self.busy=False;self.start.config(state='normal');self.choose_btn.config(state='normal');self.status.set(v)
         except queue.Empty:pass
         self.after_id=self.after(150,self.poll)
@@ -263,7 +273,7 @@ class Suite(tk.Tk):
         tk.Label(center,text='What would you like to do?',font=('Segoe UI',25,'bold'),bg=BG,fg=WHITE).pack()
         tk.Label(center,text='Choose a task to get started.',font=('Segoe UI',13),bg=BG,fg='#aebbd0').pack(pady=(7,25))
         tiles=tk.Frame(center,bg=BG); tiles.pack()
-        for key,title,desc in [('tape','Digitize a Tape','VHS & videotapes'),('disc','Digitize a Disc','DVDs & CDs'),('process','Process Videos','Remove blue screens')]:
+        for key,title,desc in [('tape','Digitize a Tape','VHS & videotapes'),('disc','Digitize a Disc','DVDs & CDs'),('process','Process Videos','Remove blank screens')]:
             self.tile(tiles,key,title,desc).pack(side='left',padx=9)
         console_row=tk.Frame(center,bg=BG); console_row.pack(pady=(16,0))
         self.button(console_row,'Open Admin Console',self.open_admin_console).pack(side='left',padx=5)
