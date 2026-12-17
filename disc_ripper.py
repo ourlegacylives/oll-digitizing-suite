@@ -262,6 +262,9 @@ class App(Embedded):
         automatic=True
         root=self.scanned; items=[(k,p) for k,p in self.items if k!='Other file' or self.other.get()]; dest=Path(self.dest.get()).expanduser().resolve(); name=re.sub(r'[^\w .-]','_',self.name.get()).strip(' .') or 'Video'; audio=self.audio.get(); ff=executable('ffmpeg'); hb=executable('HandBrakeCLI')
         if not items:raise ValueError('There are no files selected for export.')
+        cd_tracks=[(k,p) for k,p in items if k in ('Audio CD track','Mac audio CD track')]
+        if cd_tracks:items=cd_tracks
+        name=re.sub(r'(?i)\.(mp3|wav|mp4)$','',name).strip(' .') or 'Video'
         if dest==root or root in dest.parents:raise ValueError('Choose a destination outside the disc.')
         if (os.name=='nt' and ctypes.windll.kernel32.GetDriveTypeW(str(dest.anchor))==5) or (sys.platform=='darwin' and (dest==root.resolve() or root.resolve() in dest.parents)):raise ValueError('Optical drives are read-only in this application. Choose a hard drive or network folder.')
         if any(k in ('Video','DVD title set','Audio CD track','Mac audio CD track') for k,p in items) and not ff:raise ValueError('FFmpeg is missing. Run the installation script or put ffmpeg.exe in the bin folder.')
@@ -282,12 +285,16 @@ class App(Embedded):
                         elif kind=='Video':
                             out=out.with_name(out.name+'.mp4'); self.fast_video(ff,p,out,i,total)
                         elif kind=='Mac audio CD track':
-                            track=int(re.match(r'\d+',p.name).group()); out=stage/f'{name} - Track {track:02}.mp3'
+                            track=int(re.match(r'\d+',p.name).group()); out=stage/(f'{name}.mp3' if total==1 else f'{name} - Track {track:02}.mp3')
                             self.command([ff,'-nostdin','-n','-i',str(p),'-c:a','libmp3lame','-b:a','320k',str(out)])
                         elif kind=='Audio CD track':
-                            track=int(re.search(r'\d+',p.stem).group()); wav=stage/f'{name} - Track {track:02}.wav'
-                            native_cd.extract(root,track,wav,self.check,lambda fraction:self.events.put(('progress',(100*(i+fraction*.9)/total,f'Reading track {track:02}'))))
-                            self.command([ff,'-nostdin','-n','-i',str(wav),'-c:a','libmp3lame','-b:a','320k',str(wav.with_suffix('.mp3'))]); wav.unlink()
+                            track=int(re.search(r'\d+',p.stem).group())
+                            out=stage/(f'{name}.mp3' if total==1 else f'{name} - Track {track:02}.mp3')
+                            with tempfile.TemporaryDirectory(prefix='oll-cd-') as td:
+                                wav=Path(td)/'track.wav'
+                                native_cd.extract(root,track,wav,self.check,lambda fraction:self.events.put(('progress',(100*(i+fraction*.9)/total,f'Reading track {track:02}'))))
+                                self.command([ff,'-nostdin','-n','-i',str(wav),'-c:a','libmp3lame','-b:a','320k',str(out)])
+                                if not out.is_file() or out.stat().st_size==0:raise IOError('Audio export is empty.')
                         else:
                             with p.open('rb') as src,out.open('xb') as dst:
                                 while True:
@@ -305,7 +312,7 @@ class App(Embedded):
                     stem=name if len(videos)==1 else f'{name} - {index:02}'
                     publish_file(video,dest,stem,'.mp4')
                 for item in sorted(stage.rglob('*')):
-                    if item.is_file() and item.suffix.lower()!='.partial':
+                    if item.is_file() and item.suffix.lower()!='.partial' and (not cd_tracks or item.suffix.lower()=='.mp3'):
                         self.check(); publish_file(item,dest,item.stem,item.suffix)
                 # Only remove empty staging directories; retain failed encoder artifacts.
                 for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):
