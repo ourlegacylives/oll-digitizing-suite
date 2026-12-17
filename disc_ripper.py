@@ -1,5 +1,6 @@
 import base64
 import native_cd
+import wave
 import plistlib
 import os, sys, shutil, subprocess, threading, queue, tempfile, traceback, ctypes, re, json, time
 from pathlib import Path
@@ -264,16 +265,45 @@ class App(Embedded):
         if not items:raise ValueError('There are no files selected for export.')
         cd_tracks=[(k,p) for k,p in items if k in ('Audio CD track','Mac audio CD track')]
         if cd_tracks:items=cd_tracks
+        audio_only=bool(cd_tracks) or all(k=='Audio file' for k,p in items)
+        if audio_only:
+            items.sort(key=lambda item: [int(x) if x.isdigit() else x.casefold() for x in re.split(r'(\d+)',str(item[1]))])
         name=re.sub(r'(?i)\.(mp3|wav|mp4)$','',name).strip(' .') or 'Video'
         if dest==root or root in dest.parents:raise ValueError('Choose a destination outside the disc.')
         if (os.name=='nt' and ctypes.windll.kernel32.GetDriveTypeW(str(dest.anchor))==5) or (sys.platform=='darwin' and (dest==root.resolve() or root.resolve() in dest.parents)):raise ValueError('Optical drives are read-only in this application. Choose a hard drive or network folder.')
-        if any(k in ('Video','DVD title set','Audio CD track','Mac audio CD track') for k,p in items) and not ff:raise ValueError('FFmpeg is missing. Run the installation script or put ffmpeg.exe in the bin folder.')
+        if (audio_only or any(k in ('Video','DVD title set','Audio CD track','Mac audio CD track') for k,p in items)) and not ff:raise ValueError('FFmpeg is missing. Run the installation script or put ffmpeg.exe in the bin folder.')
         if any(k=='DVD title set' for k,p in items) and not hb:raise ValueError('HandBrakeCLI is missing. Run the installation script or put HandBrakeCLI.exe in the bin folder.')
         dest.mkdir(parents=True,exist_ok=True); self.progress.configure(mode='determinate',value=0)
         if any(k=='DVD title set' for k,p in items):items=[next((k,p) for k,p in items if k=='DVD title set')]
         def work():
             stage=Path(tempfile.mkdtemp(prefix=name+' - incomplete - ',dir=dest)); failures=[]; total=len(items)
             try:
+                if audio_only:
+                    with tempfile.TemporaryDirectory(prefix='oll-audio-') as td:
+                        temp=Path(td); joined=temp/'joined.wav'
+                        with wave.open(str(joined),'wb') as combined:
+                            combined.setparams((2,2,44100,0,'NONE','not compressed'))
+                            for i,(kind,p) in enumerate(items):
+                                self.check(); self.events.put(('progress',(90*i/total,f'Reading audio {i+1} of {total}')))
+                                part=temp/'part.wav'
+                                if kind=='Audio CD track':
+                                    track=int(re.search(r'\d+',p.stem).group())
+                                    native_cd.extract(root,track,part,self.check,lambda fraction:self.events.put(('progress',(90*(i+fraction)/total,f'Reading track {track:02}'))))
+                                else:
+                                    self.command([ff,'-nostdin','-y','-i',str(p),'-map','0:a:0','-vn','-ac','2','-ar','44100','-c:a','pcm_s16le',str(part)])
+                                with wave.open(str(part),'rb') as reader:
+                                    if (reader.getnchannels(),reader.getsampwidth(),reader.getframerate())!=(2,2,44100) or not reader.getnframes():raise IOError('Invalid or empty audio track.')
+                                    while True:
+                                        self.check(); data=reader.readframes(65536)
+                                        if not data:break
+                                        combined.writeframesraw(data)
+                                part.unlink()
+                        out=stage/'combined.mp3'
+                        self.events.put(('progress',(95,'Saving combined audio')))
+                        self.command([ff,'-nostdin','-n','-i',str(joined),'-map_metadata','-1','-c:a','libmp3lame','-b:a','320k',str(out)])
+                        if not out.is_file() or not out.stat().st_size:raise IOError('Audio export is empty.')
+                        self.check(); publish_file(out,dest,name,'.mp3')
+                    stage.rmdir(); self.events.put(('done',dest)); return
                 for i,(kind,p) in enumerate(items):
                     self.check(); self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}'))); rel=p.relative_to(root); out=stage/rel
                     if kind not in ('DVD title set','Audio CD track'):out.parent.mkdir(parents=True,exist_ok=True)
