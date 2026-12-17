@@ -202,6 +202,64 @@ def recover_recording(exe,source,raw,out,stop,events,pauses,started):
     for p in outputs+normalized+[listing]: p.unlink(missing_ok=True)
     return interruptions
 
+def obs_connect(password):
+    import websocket, hashlib, base64
+    ws=websocket.create_connection('ws://127.0.0.1:4455',timeout=5)
+    try:
+        hello=json.loads(ws.recv())['d']; ident={'rpcVersion':1,'eventSubscriptions':0}
+        if 'authentication' in hello:
+            auth=hello['authentication']; digest=lambda v:base64.b64encode(hashlib.sha256(v.encode()).digest()).decode()
+            ident['authentication']=digest(digest(password+auth['salt'])+auth['challenge'])
+        ws.send(json.dumps({'op':1,'d':ident}))
+        if json.loads(ws.recv()).get('op')!=2:raise RuntimeError('OBS authentication failed')
+        return ws
+    except Exception:
+        ws.close();raise
+
+def obs_request(ws,kind,**data):
+    rid=uuid.uuid4().hex;ws.send(json.dumps({'op':6,'d':{'requestType':kind,'requestId':rid,'requestData':data}}))
+    while True:
+        msg=json.loads(ws.recv()); d=msg.get('d',{})
+        if msg.get('op')==7 and d.get('requestId')==rid:
+            if not d['requestStatus']['result']:raise RuntimeError(kind+': '+d['requestStatus'].get('comment','OBS request failed'))
+            return d.get('responseData',{})
+
+def obs_frame(ws):
+    import base64,io
+    scene=obs_request(ws,'GetCurrentProgramScene')['currentProgramSceneName']
+    image=obs_request(ws,'GetSourceScreenshot',sourceName=scene,imageFormat='jpg',imageWidth=480,imageHeight=270,imageCompressionQuality=70)['imageData']
+    im=Image.open(io.BytesIO(base64.b64decode(image.split(',',1)[1]))).convert('RGB');im.thumbnail((480,270))
+    canvas=Image.new('RGB',(480,270));canvas.paste(im,((480-im.width)//2,(270-im.height)//2));return canvas.tobytes()
+
+def obs_record(exe,password,out,stop,events):
+    ws=obs_connect(password); path=None; owned=False
+    try:
+        if obs_request(ws,'GetRecordStatus')['outputActive']:raise RuntimeError('Stop the existing OBS recording first.')
+        obs_request(ws,'StartRecord');owned=True
+        events.put(('status','OBS recording — monitor the capture in OBS if picture stalls.'))
+        while not stop.wait(.5):
+            try:
+                status=obs_request(ws,'GetRecordStatus')
+                if not status['outputActive']:
+                    owned=False;break
+                data=obs_frame(ws)
+                if events.qsize()<4:events.put(('obs_preview',data))
+            except Exception as exc:
+                events.put(('status','OBS connection or preview interrupted — check OBS. '+str(exc)))
+                ws.close()
+                while not stop.wait(2):
+                    try:ws=obs_connect(password);break
+                    except Exception:pass
+        if not owned:raise RuntimeError('OBS recording ended unexpectedly. Check OBS recording folder.')
+        if not ws.connected:ws=obs_connect(password)
+        if not obs_request(ws,'GetRecordStatus')['outputActive']:raise RuntimeError('OBS is no longer recording. Original file remains in OBS recording folder.')
+        path=Path(obs_request(ws,'StopRecord')['outputPath']);owned=False
+        if not path.is_file():raise RuntimeError('OBS recording not found: '+str(path))
+        export(exe,path,out,[],events)
+    finally:
+        ws.close()
+        if owned:events.put(('status','Check OBS: recording may still be active. Original footage is retained.'))
+
 from embedded import Embedded
 class App(Embedded):
     def __init__(self, master):
@@ -226,6 +284,8 @@ class App(Embedded):
         if self.busy:return
         if not self.stop_preview():
             self.status.set('Reconnecting picture…');self.after(2000,self.restart_preview);return
+        if self.cfg.get('engine')=='obs':
+            self.preview.config(image='',text='OBS engine — preview in OBS until recording starts');self.status.set('Ready — configure capture scene in OBS');return
         if not self.exe or not self.cfg.get('video'):
             self.preview.config(image='',text='Connect your capture card, then choose Setup');self.status.set('Waiting for equipment');return
         self.preview.config(image='',text='Connecting to capture card…');self.status.set('Connecting…')
@@ -275,10 +335,12 @@ class App(Embedded):
         if not self.exe: messagebox.showerror('Setup needed','Install FFmpeg using the installation script, then reopen the app.'); return
         if not self.stop_preview():
             messagebox.showinfo('Capture card','Please wait for the preview to disconnect, then try again.');return
-        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x420'); w.transient(self); w.grab_set()
+        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x560'); w.transient(self); w.grab_set()
         vs=tk.StringVar(value=self.cfg.get('video','')); aus=tk.StringVar(value=self.cfg.get('audio','')); boxes=[]
         for label,var in [('Picture source',vs),('Sound source',aus)]:
             self.label(w,label).pack(anchor='w',padx=16,pady=(12,2)); box=ttk.Combobox(w,textvariable=var,state='readonly');box.pack(fill='x',padx=16);boxes.append(box)
+        engine=tk.StringVar(value=self.cfg.get('engine','ffmpeg')); self.label(w,'Recording engine').pack(anchor='w',padx=16); ttk.Combobox(w,textvariable=engine,values=['ffmpeg','obs'],state='readonly').pack(fill='x',padx=16)
+        password=tk.StringVar(value=getattr(self,'obs_password','')); self.label(w,'OBS WebSocket password (session only)').pack(anchor='w',padx=16); ttk.Entry(w,textvariable=password,show='*').pack(fill='x',padx=16)
         status=tk.StringVar();self.label(w,'',11,MUTED,textvariable=status,wraplength=600).pack(padx=16,pady=10)
         def refresh():
             try:v,a=devices(self.exe)
@@ -289,15 +351,21 @@ class App(Embedded):
             status.set(f'Found {len(v)} picture and {len(a)} sound devices. Select your capture card. Close OBS if devices are missing.')
         def close():w.destroy();self.restart_preview()
         def save():
-            if not vs.get() or not aus.get():status.set('Select both picture and sound sources before saving.');return
-            self.cfg.update(video=vs.get(),audio=aus.get());self.savecfg();close()
+            if engine.get()!='obs' and (not vs.get() or not aus.get()):status.set('Select both picture and sound sources before saving.');return
+            self.obs_password=password.get();self.cfg.update(video=vs.get(),audio=aus.get(),engine=engine.get());self.savecfg();close()
         bar=tk.Frame(w,bg=PANEL);bar.pack(pady=8);ttk.Button(bar,text='Refresh devices',command=refresh).pack(side='left',padx=6);ttk.Button(bar,text='Save setup',command=save).pack(side='left',padx=6)
         def details():
             messagebox.showinfo('Capture diagnostics',self.preview_detail or 'No preview error has been recorded yet.',parent=w)
         ttk.Button(w,text='View capture error',command=details).pack(pady=5)
         w.protocol('WM_DELETE_WINDOW',close);refresh()
     def begin(self):
-        if not self.exe or not self.cfg.get('video') or not self.cfg.get('audio'):self.setup();return
+        obs=self.cfg.get('engine')=='obs'
+        if not self.exe or (not obs and (not self.cfg.get('video') or not self.cfg.get('audio'))):self.setup();return
+        if obs:
+            from tkinter import simpledialog
+            password=simpledialog.askstring('OBS connection','OBS WebSocket password:',show='*',initialvalue=getattr(self,'obs_password',''),parent=self)
+            if password is None:return
+            self.obs_password=password
         name=self.name.get().strip(); folder=Path(self.folder.get())
         if not name or re.search(r'[<>:"/\\|?*]',name) or name.endswith(('.', ' ')):messagebox.showerror('Recording name','Enter a simple recording name.');return
         out=folder/(name+'.mp4')
@@ -308,10 +376,14 @@ class App(Embedded):
             recovery=folder/'OLL Recovery';recovery.mkdir(exist_ok=True);raw=recovery/(uuid.uuid4().hex+'.mkv');self.savecfg()
         except Exception as e:messagebox.showerror('Cannot start',str(e));return
         if not self.stop_preview():messagebox.showerror('Camera busy','Wait a moment and try again.');return
-        self.blank_since=None;self.seen_picture=False;self.auto_cancelled=False;self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg['video'],self.cfg['audio'])
+        self.blank_since=None;self.seen_picture=False;self.auto_cancelled=False;self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg.get('video',''),self.cfg.get('audio',''));
+        if obs:self.pause.config(state='disabled');self.status.set('Connecting to OBS…')
         def work():
             try:
-                interruptions=recover_recording(self.exe,source,raw,out,self.stop,self.events,self.pauses,self.started);self.events.put(('done',str(out)+(f'\n\nCapture interruptions: {interruptions}. Review for missing footage. Original segments retained.' if interruptions else '')))
+                interruptions=0
+                if obs:obs_record(self.exe,self.obs_password,out,self.stop,self.events)
+                else:interruptions=recover_recording(self.exe,source,raw,out,self.stop,self.events,self.pauses,self.started)
+                self.events.put(('done',str(out)+(f'\n\nCapture interruptions: {interruptions}. Review for missing footage. Original segments retained.' if interruptions else '')))
             except Exception as e:self.events.put(('error',str(e)+'\nRecovery location: '+str(raw.parent)))
         threading.Thread(target=work,daemon=True).start()
     def cancel_auto(self):
@@ -335,6 +407,8 @@ class App(Embedded):
                     generation,data=v
                     if generation!=self.preview_generation or self.busy:continue
                     im=Image.frombytes('RGB',(480,270),data);im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='');self.status.set('Waiting for tape footage' if blue(np.asarray(Image.frombytes('RGB',(480,270),data))[:,60:420]) else 'Ready to digitize')
+                if k=='obs_preview':
+                    im=Image.frombytes('RGB',(480,270),v);im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='')
                 if k=='preview':
                     data,blank,now,gap=v; im=Image.frombytes('RGB',(480,270),data); im.thumbnail((max(1,self.preview.winfo_width()-4),max(1,self.preview.winfo_height()-4)));self.photo=ImageTk.PhotoImage(im);self.preview.config(image=self.photo,text='')
                     if self.recording and self.paused is None:

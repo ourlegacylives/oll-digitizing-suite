@@ -10,7 +10,7 @@ BG='#101521'; PANEL='#1b2434'; FIELD='#2b384d'; NAVY='#1c2754'; GOLD='#f9b43b'; 
 ROOT=Path(__file__).resolve().parent
 VIDEO={'.mp4','.mov','.avi','.mpeg','.mpg','.m4v','.wmv','.mts','.m2ts','.mkv','.dat','.vob','.3gp','.asf','.webm','.mod','.ts'}
 PHOTO={'.jpg','.jpeg','.png','.tif','.tiff','.bmp','.gif','.heic','.webp','.pcd','.raw','.cr2','.nef'}
-AUDIO={'.wav','.mp3','.flac','.m4a','.wma','.ogg','.aac','.aiff'}
+AUDIO={'.wav','.mp3','.flac','.m4a','.wma','.ogg','.aac','.aiff','.aif','.mp2','.opus','.m4b','.au','.aifc'}
 class Cancelled(Exception): pass
 
 def publish_file(source,dest,stem,suffix):
@@ -261,11 +261,13 @@ class App(Embedded):
         if self.busy or not self.scanned:return
         if self.preview_proc is not None:raise ValueError('Wait for the preview to finish.')
         automatic=True
-        root=self.scanned; items=[(k,p) for k,p in self.items if k!='Other file' or self.other.get()]; dest=Path(self.dest.get()).expanduser().resolve(); name=re.sub(r'[^\w .-]','_',self.name.get()).strip(' .') or 'Video'; audio=self.audio.get(); ff=executable('ffmpeg'); hb=executable('HandBrakeCLI')
+        root=self.scanned; items=[(k,p) for k,p in self.items if k!='Other file' or self.other.get()]; dest=Path(self.dest.get()).expanduser().resolve(); name=re.sub(r'[<>:\x22/\\|?*\x00-\x1f]','_',self.name.get()).strip(' .') or 'Video'; audio=self.audio.get(); ff=executable('ffmpeg'); hb=executable('HandBrakeCLI')
         if not items:raise ValueError('There are no files selected for export.')
         cd_tracks=[(k,p) for k,p in items if k in ('Audio CD track','Mac audio CD track')]
         if cd_tracks:items=cd_tracks
-        audio_only=bool(cd_tracks) or all(k=='Audio file' for k,p in items)
+        audio_files=[(k,p) for k,p in items if k=='Audio file']
+        audio_only=bool(cd_tracks) or (bool(audio_files) and not any(k in ('Video','DVD title set','Photo') for k,p in items))
+        if audio_only and not cd_tracks:items=audio_files
         if audio_only:
             items.sort(key=lambda item: [int(x) if x.isdigit() else x.casefold() for x in re.split(r'(\d+)',str(item[1]))])
         name=re.sub(r'(?i)\.(mp3|wav|mp4)$','',name).strip(' .') or 'Video'
