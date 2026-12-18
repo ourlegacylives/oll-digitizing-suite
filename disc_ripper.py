@@ -13,10 +13,14 @@ PHOTO={'.jpg','.jpeg','.png','.tif','.tiff','.bmp','.gif','.heic','.webp','.pcd'
 AUDIO={'.wav','.mp3','.flac','.m4a','.wma','.ogg','.aac','.aiff','.aif','.mp2','.opus','.m4b','.au','.aifc'}
 class Cancelled(Exception): pass
 
-def publish_file(source,dest,stem,suffix):
-    # Reserve a unique destination without overwriting an existing customer file.
-    stem=stem.strip(' .') or 'Video'
+def safe_export_name(stem):
+    stem=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',str(stem)).strip(' .') or 'Video'
     if re.fullmatch(r'(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])',stem.split('.')[0]):stem='_'+stem
+    return stem
+
+def publish_file(source,dest,stem,suffix,remove_source=True,check=lambda:None):
+    # Reserve a unique destination without overwriting an existing customer file.
+    stem=safe_export_name(stem)
     n=1
     while True:
         target=dest/(stem+('' if n==1 else f' ({n})')+suffix)
@@ -26,14 +30,56 @@ def publish_file(source,dest,stem,suffix):
             n+=1; continue
         try:
             with dst, source.open('rb') as src:
-                shutil.copyfileobj(src,dst,1024*1024)
+                while True:
+                    check(); chunk=src.read(1024*1024)
+                    if not chunk:break
+                    dst.write(chunk)
             if target.stat().st_size!=source.stat().st_size:raise IOError('Transferred file size does not match.')
-        except Exception:
+        except BaseException:
             try:target.unlink()
             except OSError:pass
             raise
-        source.unlink()
+        if remove_source:source.unlink()
         return target
+
+def reserve_album_folder(dest,name):
+    stem=safe_export_name(name); n=1
+    while True:
+        folder=dest/(stem+('' if n==1 else f' ({n})'))
+        try:folder.mkdir();return folder
+        except FileExistsError:n+=1
+
+def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
+    # Give every verified file its requested name locally before attempting NAS
+    # writes. Keep the verified local set until all copies have succeeded.
+    ready=stage/'Verified';ready.mkdir()
+    files=[]
+    for source,stem in outputs:
+        check();files.append(publish_file(source,ready,stem,'.mp3',check=check))
+    grouped=mode=='separate' and len(files)>1
+    folder=reserve_album_folder(dest,name) if grouped else dest
+    written=[]
+    try:
+        for source in files:
+            check()
+            written.append(publish_file(source,folder,source.stem,'.mp3',remove_source=False,check=check))
+        check()
+    except BaseException:
+        # Roll back only files created by this attempt; existing customer files
+        # are never overwritten. Verified originals remain in the local folder.
+        for target in written:
+            try:target.unlink()
+            except OSError:pass
+        if grouped:
+            try:folder.rmdir()
+            except OSError:pass
+        raise
+    for source in files:
+        try:source.unlink()
+        except OSError:pass
+    try:ready.rmdir()
+    except OSError:pass
+    return folder
 
 def drives():
     if os.name=='nt':
@@ -272,10 +318,10 @@ class App(Embedded):
             messagebox.showerror('File name required','Enter a file name at the top of the window.'); self.name_entry.focus_set(); return
         self.start_scan(rip_after=True)
     def audio_options(self,items,name):
-        dialog=tk.Toplevel(self); dialog.title('Audio export'); dialog.transient(self); dialog.geometry('650x520'); dialog.configure(bg=PANEL)
-        mode=tk.StringVar(value='merge'); result=[]; entries=[]
+        dialog=tk.Toplevel(self); dialog.title('Audio export'); dialog.transient(self.winfo_toplevel()); dialog.geometry('650x520'); dialog.configure(bg=PANEL)
+        mode=tk.StringVar(value='separate' if len(items)>1 else 'merge'); result=[]; entries=[]
         self.label(dialog,f'{len(items)} audio tracks / files detected',16).pack(anchor='w',padx=16,pady=12)
-        for value,label in [('merge','One audio file'),('separate','Separate audio tracks')]:
+        for value,label in [('separate','Separate tracks in a folder (recommended)'),('merge','One combined audio file')]:
             ttk.Radiobutton(dialog,text=label,value=value,variable=mode).pack(anchor='w',padx=16,pady=4)
         footer=tk.Frame(dialog,bg=PANEL); footer.pack(side='bottom',fill='x',padx=16,pady=12)
         area=tk.Frame(dialog,bg=PANEL); area.pack(fill='both',expand=True,padx=16,pady=8)
@@ -283,7 +329,7 @@ class App(Embedded):
         rows=tk.Frame(canvas,bg=PANEL); window=canvas.create_window((0,0),window=rows,anchor='nw'); rows.bind('<Configure>',lambda e:canvas.configure(scrollregion=canvas.bbox('all'))); canvas.bind('<Configure>',lambda e:canvas.itemconfigure(window,width=e.width)); rows.columnconfigure(1,weight=1)
         for i,(kind,path) in enumerate(items):
             self.label(rows,f'Track {i+1:02}',12).grid(row=i,column=0,sticky='w',pady=5)
-            var=tk.StringVar(value=f'{name} - Track {i+1:02}'); entry=ttk.Entry(rows,textvariable=var,font=('Segoe UI',12)); entry.grid(row=i,column=1,sticky='ew',padx=8,pady=5); entries.append((var,entry))
+            var=tk.StringVar(value=f'Track {i+1:02}'); entry=ttk.Entry(rows,textvariable=var,font=('Segoe UI',12)); entry.grid(row=i,column=1,sticky='ew',padx=8,pady=5); entries.append((var,entry))
         def toggle(*args):
             for var,entry in entries:entry.configure(state='normal' if mode.get()=='separate' else 'disabled')
         mode.trace_add('write',toggle); toggle()
@@ -315,7 +361,7 @@ class App(Embedded):
         if (audio_only or any(k in ('Video','DVD title set','Audio CD track','Mac audio CD track') for k,p in items)) and not ff:raise ValueError('FFmpeg is missing. Run the installation script or put ffmpeg.exe in the bin folder.')
         if any(k=='DVD title set' for k,p in items) and not hb:raise ValueError('HandBrakeCLI is missing. Run the installation script or put HandBrakeCLI.exe in the bin folder.')
         mode,names='merge',[name]
-        if audio_only:
+        if audio_only and len(items)>1:
             options=self.audio_options(items,name)
             if options is None:return
             mode,names=options
@@ -366,13 +412,11 @@ class App(Embedded):
                                 part.unlink()
                         if mode=='merge':encode(joined,expected_frames,name,0)
                         self.events.put(('progress',(97,'Transferring verified audio')))
-                        for out,stem in outputs:
-                            self.check()
-                            # Keep intended names in local recovery folder as well.
-                            local=publish_file(out,stage,stem,'.mp3')
-                            try:publish_file(local,dest,stem,'.mp3')
-                            except OSError as e:raise RuntimeError('Audio is ready, but the destination could not be written. Remaining audio is in the local folder below.') from e
-                    stage.rmdir(); self.events.put(('audio_done',(dest,total,expected_frames/44100,mode))); return
+                        try:published=publish_audio_outputs(outputs,stage,dest,name,mode,self.check)
+                        except OSError as e:raise RuntimeError('Audio is ready, but the destination could not be written. Verified audio remains in the local recovery folder.') from e
+                    try:stage.rmdir()
+                    except OSError:pass
+                    self.events.put(('audio_done',(published,total,expected_frames/44100,mode))); return
                 for i,(kind,p) in enumerate(items):
                     self.check(); self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}'))); rel=p.relative_to(root); out=stage/rel
                     if kind not in ('DVD title set','Audio CD track'):out.parent.mkdir(parents=True,exist_ok=True)

@@ -1,9 +1,8 @@
 import tkinter as tk
 from tkinter import messagebox, filedialog, ttk
 from pathlib import Path
-import os, sys, time, subprocess, threading, queue, shutil
+import os, sys, time, subprocess, threading, queue, shutil, math, tempfile
 import updater
-from embedded import silent_black_ranges
 import webbrowser, json, urllib.request, http.cookiejar, re
 from urllib.parse import urlsplit
 from tkinter import simpledialog
@@ -45,59 +44,204 @@ class NavButton(tk.Canvas):
     configure=config
 
 
-# Detect solid blue and sustained silent black sections.
-def blue_ranges(path, progress=lambda x:None, phase=lambda x:None):
-    import json
-    info=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(path)]))
-    duration=float(info['format']['duration']); audio=any(s['codec_type']=='audio' for s in info['streams'])
-    p=subprocess.Popen(['ffmpeg','-v','error','-i',str(path),'-an','-vf','fps=5,scale=32:24','-pix_fmt','rgb24','-f','rawvideo','-'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-    runs=[]; start=None; i=0
+# Process only finalized local files; no original is modified.
+class BatchCancelled(Exception):
+    pass
+
+VIDEO_EXTENSIONS={'.mp4','.mov','.avi','.mkv','.m4v','.mpg','.mpeg','.wmv','.mts','.m2ts','.ts','.webm','.3gp','.asf','.mod'}
+NO_WINDOW=getattr(subprocess,'CREATE_NO_WINDOW',0)
+
+def monitored_output(cmd,unit=None,check=lambda:None,idle_seconds=180,diagnostics=False,media_progress=False):
+    # One background reader prevents a damaged input or stalled FFmpeg pipe
+    # from blocking the worker forever. stderr goes to a file, not a pipe.
+    with tempfile.TemporaryFile() as err:
+        proc=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT if diagnostics else err,creationflags=NO_WINDOW)
+        messages=queue.Queue(maxsize=32);stop=threading.Event()
+        def send(value):
+            while not stop.is_set():
+                try:messages.put(value,timeout=.2);return
+                except queue.Full:pass
+        def reader():
+            try:
+                while not stop.is_set():
+                    data=proc.stdout.read(unit) if unit else proc.stdout.readline()
+                    if not data:break
+                    send(data)
+            except Exception as e:send(e)
+            finally:send(None)
+        thread=threading.Thread(target=reader,daemon=True);thread.start()
+        last=time.monotonic();last_advance=last;max_media_time=-1;tail=[]
+        try:
+            while True:
+                check()
+                try:value=messages.get(timeout=.25)
+                except queue.Empty:
+                    if time.monotonic()-last>idle_seconds:raise RuntimeError('FFmpeg stopped responding; file skipped.')
+                    continue
+                last=time.monotonic()
+                if value is None:break
+                if isinstance(value,Exception):raise value
+                if diagnostics:tail.append(value);tail=tail[-20:]
+                if media_progress:
+                    position=progress_time(value)
+                    if position is not None and position>max_media_time:
+                        max_media_time=position;last_advance=time.monotonic()
+                    if time.monotonic()-last_advance>idle_seconds:raise RuntimeError('FFmpeg made no media progress; file skipped.')
+                yield value
+            while proc.poll() is None:
+                check()
+                if time.monotonic()-last>idle_seconds:raise RuntimeError('FFmpeg did not finish; file skipped.')
+                time.sleep(.1)
+            if proc.returncode:
+                err.seek(0,2);err.seek(max(0,err.tell()-3000))
+                details=b''.join(tail) if diagnostics else err.read()
+                raise RuntimeError(details.decode(errors='replace').strip()[-3000:] or 'FFmpeg reported a damaged or unsupported file.')
+        finally:
+            stop.set()
+            if proc.poll() is None:
+                proc.kill()
+                try:proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:pass
+            thread.join(timeout=2)
+            if not thread.is_alive():proc.stdout.close()
+
+def probe_video(path,probe='ffprobe'):
     try:
-        while True:
-            b=p.stdout.read(2304)
-            if len(b)!=2304:break
-            r=b[0::3]; g=b[1::3]; bl=b[2::3]
-            good=sum(z>=90 and z-x>=45 and z-y>=35 for x,y,z in zip(r,g,bl))>=745 and max(bl)-min(bl)<=65 and max(r)-min(r)<=55 and max(g)-min(g)<=55
-            if good and start is None:start=i
-            if not good and start is not None:
-                if i-start>=15:runs.append((start/5,i/5))
-                start=None
-            i+=1
-            if i%10==0:progress(min(99,100*i/5/max(duration,.01)))
-        if p.wait()!=0:raise RuntimeError('Video scan failed')
-        if start is not None and i-start>=15:runs.append((start/5,duration))
-    finally:
-        if p.poll() is None:p.kill();p.wait()
+        r=subprocess.run([probe,'-v','error','-show_streams','-show_format','-of','json',str(path)],
+            capture_output=True,timeout=30,creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:raise RuntimeError('Media could not be opened within 30 seconds.')
+    if r.returncode:raise RuntimeError(r.stderr.decode(errors='replace')[-600:].strip() or 'Unreadable video')
+    info=json.loads(r.stdout);streams=info.get('streams',[])
+    videos=[s for s in streams if s.get('codec_type')=='video' and not s.get('disposition',{}).get('attached_pic')]
+    if not videos:raise RuntimeError('No readable video stream')
+    video=videos[0];audio=next((s for s in streams if s.get('codec_type')=='audio'),None)
+    duration=None
+    for value in (video.get('duration'),info.get('format',{}).get('duration')):
+        try:
+            seconds=float(value)
+            if math.isfinite(seconds) and seconds>0:duration=seconds;break
+        except (ValueError,TypeError):pass
+    if duration is None:raise RuntimeError('Unable to determine video duration')
+    return duration,video['index'],audio['index'] if audio else None
+
+def progress_time(line):
+    if line.startswith((b'out_time_us=',b'out_time_ms=')):
+        try:return max(0,int(line.split(b'=',1)[1])/1e6)
+        except ValueError:pass
+    if line.startswith(b'out_time='):
+        try:
+            h,m,v=line.split(b'=',1)[1].strip().split(b':')
+            return max(0,int(h)*3600+int(m)*60+float(v))
+        except (ValueError,TypeError):pass
+    return None
+
+def merge_intervals(runs,duration):
+    merged=[]
+    for start,end in sorted(runs):
+        start=max(0,min(duration,start));end=max(0,min(duration,end))
+        if end<=start:continue
+        if merged and start<=merged[-1][1]:merged[-1]=(merged[-1][0],max(end,merged[-1][1]))
+        else:merged.append((start,end))
+    return merged
+
+def black_ranges(path,duration,video,audio,ff='ffmpeg',progress=lambda x:None,check=lambda:None):
+    # FFmpeg reports black and silence intervals through its diagnostics.
+    # Capture those diagnostics directly through a pipe, with progress records
+    # mixed in so a stuck process can be stopped.
+    cmd=[ff,'-hide_banner','-nostdin','-xerror','-threads','4','-filter_threads','2','-i',str(path),
+         '-map',f'0:{video}','-vf','blackdetect=d=10:pix_th=0.08:pic_th=0.995']
+    if audio is not None:cmd+=['-map',f'0:{audio}','-af','silencedetect=n=-45dB:d=0.5']
+    else:cmd+=['-an']
+    cmd+=['-progress','pipe:1','-nostats','-f','null','-']
+    # Parse diagnostics and progress in the same monitored output stream.
+    blacks=[];silences=[];silence_start=None
+    for line in monitored_output(cmd,check=check,diagnostics=True,media_progress=True):
+        t=progress_time(line)
+        if t is not None:progress(min(99,100*t/duration))
+        text=line.decode(errors='replace')
+        for m in re.finditer(r'black_start:([-\d.]+)\s+black_end:([-\d.]+)',text):
+            blacks.append((float(m[1]),float(m[2])))
+        for m in re.finditer(r'silence_(start|end):\s*(-?[\d.]+)',text):
+            if m[1]=='start':silence_start=float(m[2])
+            elif silence_start is not None:
+                silences.append((silence_start,float(m[2])));silence_start=None
+    if silence_start is not None:silences.append((silence_start,duration))
     progress(100)
-    phase("Checking extended black screens and audio…")
-    progress(0)
-    runs=sorted(runs+silent_black_ranges(path,progress=progress,duration=duration))
-    keep=[]; pos=0
+    if audio is None:return blacks
+    return [(max(a,c),min(b,d)) for a,b in blacks for c,d in silences if min(b,d)-max(a,c)>=10]
+
+def blue_ranges(path,progress=lambda x:None,phase=lambda x:None,check=lambda:None,ff='ffmpeg',probe='ffprobe'):
+    duration,video,audio=probe_video(path,probe)
+    runs=[];start=None;i=0
+    cmd=[ff,'-hide_banner','-nostdin','-v','error','-xerror','-threads','4','-filter_threads','2','-i',str(path),
+         '-map',f'0:{video}','-an','-vf','fps=5,scale=32:24','-pix_fmt','rgb24','-threads','1','-f','rawvideo','-']
+    for frame in monitored_output(cmd,unit=2304,check=check):
+        if len(frame)!=2304:raise RuntimeError('Incomplete frame while scanning video')
+        r=frame[0::3];g=frame[1::3];bl=frame[2::3]
+        good=sum(z>=90 and z-x>=45 and z-y>=35 for x,y,z in zip(r,g,bl))>=745 and max(bl)-min(bl)<=65 and max(r)-min(r)<=55 and max(g)-min(g)<=55
+        if good and start is None:start=i
+        if not good and start is not None:
+            if i-start>=15:runs.append((start/5,i/5))
+            start=None
+        i+=1
+        if i%10==0:progress(min(34,35*i/5/duration))
+    if not i:raise RuntimeError('No frames decoded')
+    if start is not None and i-start>=15:runs.append((start/5,duration))
+    progress(35);phase('Checking extended black screens and audio')
+    runs=merge_intervals(runs+black_ranges(path,duration,video,audio,ff,lambda v:progress(35+.30*v),check),duration)
+    keep=[];pos=0
     for a,b in runs:
-        # Retain a small safety margin at transitions to avoid cutting real footage.
-        a=0 if a==0 else min(b,a+.2); b=duration if b>=duration-.2 else max(a,b-.2)
+        # Merge overlapping detectors first, then leave a conservative 0.2 s
+        # buffer at transitions between blank and real picture.
+        a=0 if a<=.001 else min(b,a+.2);b=duration if b>=duration-.2 else max(a,b-.2)
         if a>pos:keep.append((pos,a))
         pos=max(pos,b)
     if pos<duration:keep.append((pos,duration))
-    progress(100)
-    return runs,keep,audio
+    progress(65)
+    return runs,keep,audio,video,duration
+
+def encode_clean_video(source,target,keep,video,audio,ff='ffmpeg',probe='ffprobe',progress=lambda x:None,check=lambda:None):
+    filters=[];labels=[]
+    for j,(a,b) in enumerate(keep):
+        filters.append(f'[0:{video}]trim=start={a:.6f}:end={b:.6f},setpts=PTS-STARTPTS[v{j}]');labels.append(f'[v{j}]')
+        if audio is not None:filters.append(f'[0:{audio}]atrim=start={a:.6f}:end={b:.6f},asetpts=PTS-STARTPTS[a{j}]');labels.append(f'[a{j}]')
+    filters.append(''.join(labels)+f'concat=n={len(keep)}:v=1:a={int(audio is not None)}[v]'+('[a]' if audio is not None else ''));filters.append('[v]pad=ceil(iw/2)*2:ceil(ih/2)*2[vout]')
+    expected=sum(b-a for a,b in keep)
+    with tempfile.TemporaryDirectory(prefix='oll-filter-') as td:
+        script=Path(td)/'filters.txt';script.write_text(';'.join(filters),encoding='utf-8')
+        # A filter script avoids Windows command length limits on long tapes.
+        cmd=[ff,'-hide_banner','-nostdin','-v','error','-xerror','-y','-threads','4','-i',str(source),'-filter_complex_threads','2','-filter_complex_script',str(script),
+             '-map','[vout]','-c:v','libx264','-threads','4','-preset','fast','-crf','18','-pix_fmt','yuv420p']
+        if audio is not None:cmd+=['-map','[a]','-c:a','aac','-b:a','192k']
+        cmd+=['-progress','pipe:1','-nostats','-movflags','+faststart',str(target)]
+        for line in monitored_output(cmd,check=check,media_progress=True):
+            t=progress_time(line)
+            if t is not None:progress(65+min(32,32*t/max(expected,.01)))
+    check()
+    actual,_,output_audio=probe_video(target,probe)
+    if audio is not None and output_audio is None:raise RuntimeError('Processed video is missing audio')
+    if not target.stat().st_size or abs(actual-expected)>max(1.0,len(keep)*.15):
+        raise RuntimeError('Processed video failed duration verification')
+    progress(99)
+    return actual
 
 class ProcessApp(tk.Frame):
     def __init__(self,parent):
-        super().__init__(parent,bg=BG); self.busy=False; self.worker=None; self.events=queue.Queue(); self.folder=tk.StringVar(); self.status=tk.StringVar(value='Choose a folder of videos.'); self.after_id=None
+        super().__init__(parent,bg=BG); self.busy=False; self.worker=None; self.events=queue.Queue(); self.stop_event=threading.Event(); self.folder=tk.StringVar(); self.recheck=tk.BooleanVar(value=False); self.recursive=tk.BooleanVar(value=False); self.status=tk.StringVar(value='Choose a folder of videos.'); self.after_id=None
         p=tk.Frame(self,bg=BG,padx=24,pady=14);p.pack(fill='both',expand=True)
         tk.Label(p,text='VIDEO WORKSPACE',bg=BG,fg=GOLD,font=('Segoe UI',9,'bold')).pack(anchor='w')
         tk.Label(p,text='Process videos',bg=BG,fg=WHITE,font=('Segoe UI',24,'bold')).pack(anchor='w')
         tk.Label(p,text='Remove blank screens • Original recordings stay untouched',bg=BG,fg='#aebbd0',font=('Segoe UI',11)).pack(anchor='w',pady=(2,12))
         panel=tk.Frame(p,bg='#1b2434',padx=18,pady=12,highlightbackground='#344158',highlightthickness=1);panel.pack(fill='x')
         tk.Label(panel,text='SOURCE FOLDER',bg='#1b2434',fg='#aebbd0',font=('Segoe UI',10,'bold')).pack(anchor='w')
-        row=tk.Frame(panel,bg='#1b2434');row.pack(fill='x',pady=(4,0));tk.Entry(row,textvariable=self.folder,font=('Segoe UI',11),bg='#101521',fg=WHITE,insertbackground=WHITE,relief='flat').pack(side='left',fill='x',expand=True,ipady=8);self.choose_btn=NavButton(row,'Browse',self.choose);self.choose_btn.pack(side='left',padx=(8,0))
-        row=tk.Frame(p,bg=BG);row.pack(fill='x',pady=8);self.start=NavButton(row,'Start processing',self.run);self.start.pack(side='left');tk.Label(row,text='Output: Processed subfolder',bg=BG,fg='#aebbd0').pack(side='left',padx=12)
+        row=tk.Frame(panel,bg='#1b2434');row.pack(fill='x',pady=(4,0));self.source_entry=tk.Entry(row,textvariable=self.folder,font=('Segoe UI',11),bg='#101521',fg=WHITE,insertbackground=WHITE,relief='flat');self.source_entry.pack(side='left',fill='x',expand=True,ipady=8);self.choose_btn=NavButton(row,'Browse',self.choose);self.choose_btn.pack(side='left',padx=(8,0))
+        row=tk.Frame(p,bg=BG);row.pack(fill='x',pady=8);self.start=NavButton(row,'Start processing',self.run);self.start.pack(side='left');self.stop_btn=NavButton(row,'Stop batch',self.stop);self.stop_btn.pack(side='left',padx=8);self.stop_btn.config(state='disabled');tk.Label(row,text='Output: Processed subfolder',bg=BG,fg='#aebbd0').pack(side='left',padx=12)
+        options=tk.Frame(p,bg=BG);options.pack(fill='x',pady=(0,8));self.recursive_btn=tk.Checkbutton(options,text='Include subfolders',variable=self.recursive,bg=BG,fg=WHITE,selectcolor='#26334a',activebackground=BG,activeforeground=WHITE);self.recursive_btn.pack(side='left');self.recheck_btn=tk.Checkbutton(options,text='Recheck previous files',variable=self.recheck,bg=BG,fg=WHITE,selectcolor='#26334a',activebackground=BG,activeforeground=WHITE);self.recheck_btn.pack(side='left',padx=12)
         panel=tk.Frame(p,bg='#1b2434',padx=18,pady=12,highlightbackground='#344158',highlightthickness=1);panel.pack(fill='x')
         tk.Label(panel,text='PROCESSING PROGRESS',bg='#1b2434',fg='#aebbd0',font=('Segoe UI',9,'bold')).pack(anchor='w',pady=(0,6));self.phase=tk.StringVar(value='Ready');self.detail=tk.StringVar(value='Waiting for videos');self.overall=tk.StringVar(value='0%');self.file_pct=tk.StringVar(value='0%')
         def meter(label,var):
             r=tk.Frame(panel,bg='#1b2434');r.pack(fill='x');tk.Label(r,text=label,bg='#1b2434',fg=WHITE,font=('Segoe UI',11,'bold')).pack(side='left');tk.Label(r,textvariable=var,bg='#1b2434',fg=GOLD,font=('Segoe UI',11,'bold')).pack(side='right');bar=ttk.Progressbar(panel,mode='determinate',style='OLL.Horizontal.TProgressbar');bar.pack(fill='x',pady=(3,8));return bar
-        self.bar=meter('Overall batch',self.overall);self.file_bar=meter('Current stage',self.file_pct)
+        self.bar=meter('Overall batch',self.overall);self.file_bar=meter('Current file',self.file_pct)
         tk.Label(panel,textvariable=self.status,bg='#1b2434',fg=GOLD,anchor='w',wraplength=700,justify='left').pack(fill='x')
         tk.Label(p,text='Activity & completed files',bg=BG,fg=WHITE,font=('Segoe UI',12,'bold')).pack(anchor='w',pady=(10,4))
         logrow=tk.Frame(p,bg=BG);logrow.pack(fill='both',expand=True);scroll=ttk.Scrollbar(logrow);scroll.pack(side='right',fill='y');self.log=tk.Text(logrow,bg='#1b2434',fg=WHITE,relief='flat',height=4,state='disabled',padx=10,pady=6,yscrollcommand=scroll.set);self.log.pack(fill='both',expand=True);self.log.tag_configure('ok',foreground='#8ed5ad');self.log.tag_configure('error',foreground='#ff9999');self.log.tag_configure('skip',foreground='#aebbd0');scroll.config(command=self.log.yview)
@@ -108,59 +252,99 @@ class ProcessApp(tk.Frame):
         if p:self.folder.set(p)
     def run(self):
         if self.busy:return
-        p=Path(self.folder.get())
+        p=Path(self.folder.get()).expanduser()
         if not self.folder.get() or not p.is_dir():messagebox.showinfo('Choose folder','Select a valid video folder.');return
-        self.busy=True;self.start.config(state='disabled');self.bar['value']=0;self.file_bar['value']=0;self.overall.set('0%');self.file_pct.set('0%');self.choose_btn.config(state='disabled');self.log.config(state='normal');self.log.delete('1.0','end');self.log.config(state='disabled')
-        self.worker=threading.Thread(target=self.work,args=(p,),daemon=True);self.worker.start()
-    def work(self,p):
-        import json, hashlib
-        counts={'processed':0,'skipped':0,'unchanged':0,'failed':0}
+        self.busy=True;self.stop_event.clear();self.start.config(state='disabled');self.stop_btn.config(state='normal')
+        self.bar['value']=0;self.file_bar['value']=0;self.overall.set('0%');self.file_pct.set('0%')
+        self.status.set('Finding videos…');self.choose_btn.config(state='disabled');self.source_entry.configure(state='disabled')
+        self.recursive_btn.configure(state='disabled');self.recheck_btn.configure(state='disabled')
+        self.log.config(state='normal');self.log.delete('1.0','end');self.log.config(state='disabled')
+        self.worker=threading.Thread(target=self.work,args=(p,self.recursive.get(),self.recheck.get()),daemon=True);self.worker.start()
+    def stop(self):
+        if self.busy:self.stop_event.set();self.status.set('Stopping safely…');self.stop_btn.config(state='disabled')
+    def work(self,p,recursive=False,recheck=False):
+        counts={'processed':0,'skipped':0,'unchanged':0,'failed':0};stopped=False
+        def check():
+            if self.stop_event.is_set():raise BatchCancelled()
         try:
-            out=p/'Processed';out.mkdir(exist_ok=True); log=out/'.oll-blank-v2-completed.json'
-            try:history=json.loads(log.read_text())
+            ff=shutil.which('ffmpeg');probe=shutil.which('ffprobe')
+            if not ff or not probe:raise RuntimeError('FFmpeg or FFprobe is missing. Run Install tools before processing.')
+            out=p/'Processed'
+            if recursive:
+                files=[]
+                for folder,dirs,names in os.walk(p,followlinks=False):
+                    check()
+                    dirs[:]=[d for d in dirs if d.casefold()!='processed' and not (Path(folder)/d).is_symlink()]
+                    files.extend(Path(folder)/n for n in names if Path(n).suffix.lower() in VIDEO_EXTENSIONS and '.partial.' not in n.casefold())
+            else:files=[x for x in p.iterdir() if x.is_file() and x.suffix.lower() in VIDEO_EXTENSIONS and '.partial.' not in x.name.casefold()]
+            files=sorted(files,key=lambda f:str(f).casefold())
+            if not files:
+                self.events.put(('log','No supported videos found. Choose a folder containing recordings or enable Include subfolders.'))
+                return
+            out.mkdir(exist_ok=True);log=out/'.oll-blank-v2-completed.json'
+            try:
+                history=json.loads(log.read_text(encoding='utf-8'))
+                if not isinstance(history,dict):history={}
             except (OSError,ValueError):history={}
-            files=sorted(x for x in p.iterdir() if x.is_file() and x.suffix.lower() in {'.mp4','.mov','.avi','.mkv','.m4v','.mpg','.mpeg','.wmv'})
             for i,f in enumerate(files):
-                self.events.put(('status',f'{i+1} of {len(files)} · Scanning {f.name}')); self.events.put(('file',0)); tmp=None
+                check()
+                rel=f.relative_to(p);key=rel.as_posix();prefix=f'{i+1} of {len(files)}';tmp=None
+                def status(text):self.events.put(('status',f'{prefix} · {text} · {f.name}'))
+                def progress(v):
+                    v=max(0,min(100,v));self.events.put(('file',v));self.events.put(('progress',100*(i+v/100)/len(files)))
+                status('Checking video');progress(0)
                 try:
-                    st=f.stat(); sig=f'{st.st_size}:{st.st_mtime_ns}'; old=history.get(f.name,{})
-                    if old.get('sig')==sig and (not old.get('output') or (out/old['output']).is_file()):counts['skipped']+=1;self.events.put(('log','Skipped · '+f.name));continue
-                    runs,keep,audio=blue_ranges(f,lambda v:self.events.put(('file',v)),lambda v:self.events.put(('status',f'{i+1} of {len(files)} · {v} {f.name}')))
-                    self.events.put(('file',100))
-                    if not runs:counts['unchanged']+=1;entry={'sig':sig,'output':None};self.events.put(('log','No blank sections · '+f.name))
-                    elif not keep:raise RuntimeError('Entire video appears blank; original retained')
+                    st=f.stat();sig=f'{st.st_size}:{st.st_mtime_ns}';old=history.get(key,{})
+                    if not isinstance(old,dict):old={}
+                    prior=old.get('output')
+                    previous_ok=prior is None or isinstance(prior,str) and (out/prior).is_file() and (out/prior).stat().st_size>0
+                    if not recheck and old.get('sig')==sig and previous_ok:
+                        counts['skipped']+=1;self.events.put(('log','Skipped (already checked) · '+key));progress(100);continue
+                    status('Scanning for blue screens')
+                    runs,keep,audio,video,duration=blue_ranges(f,progress,status,check,ff,probe)
+                    check()
+                    if not runs:
+                        counts['unchanged']+=1;entry={'sig':sig,'output':None};self.events.put(('log','No blank sections · '+key))
+                    elif not keep or sum(b-a for a,b in keep)<.1:raise RuntimeError('Entire video appears blank; original retained')
                     else:
-                        self.events.put(('status',f'{i+1} of {len(files)} · Removing blank sections from {f.name}'))
-                        target=out/(f.stem+'-'+f.suffix[1:].lower()+'-processed.mp4'); n=2
-                        while target.exists():target=out/(f.stem+f'-processed-{n}.mp4');n+=1
-                        tmp=target.with_suffix('.partial.mp4'); filters=[]; labels=[]
-                        for j,(a,b) in enumerate(keep):
-                            filters.append(f'[0:v:0]trim=start={a:.6f}:end={b:.6f},setpts=PTS-STARTPTS[v{j}]');labels.append(f'[v{j}]')
-                            if audio:filters.append(f'[0:a:0]atrim=start={a:.6f}:end={b:.6f},asetpts=PTS-STARTPTS[a{j}]');labels.append(f'[a{j}]')
-                        filters.append(''.join(labels)+f'concat=n={len(keep)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
-                        cmd=['ffmpeg','-v','error','-nostdin','-n','-i',str(f),'-filter_complex',';'.join(filters),'-map','[v]','-c:v','libx264','-preset','fast','-crf','18','-pix_fmt','yuv420p']
-                        if audio:cmd+=['-map','[a]','-c:a','aac','-b:a','192k']
-                        self.events.put(('file',0))
-                        import tempfile
-                        with tempfile.TemporaryFile() as err:
-                            proc=subprocess.Popen(cmd+['-progress','pipe:1','-nostats','-movflags','+faststart',str(tmp)],stdout=subprocess.PIPE,stderr=err,text=True)
-                            duration=sum(b-a for a,b in keep)
-                            for line in proc.stdout:
-                                if line.startswith('out_time_us='):
-                                    try:self.events.put(('file',min(99,100*int(line.split('=',1)[1])/1e6/max(duration,.01))))
-                                    except ValueError:pass
-                            if proc.wait():
-                                err.seek(0);raise RuntimeError(err.read().decode(errors='replace')[-600:] or 'Encoding failed')
-                        self.events.put(('file',100))
-                        if not tmp.stat().st_size:raise RuntimeError('Empty output')
-                        tmp.rename(target);entry={'sig':sig,'output':target.name};counts['processed']+=1;self.events.put(('log','Processed · '+f.name))
-                    history[f.name]=entry; t=log.with_suffix('.tmp');t.write_text(json.dumps(history,indent=2));os.replace(t,log)
+                        status('Removing blank sections')
+                        folder=out/rel.parent;folder.mkdir(parents=True,exist_ok=True)
+                        stem=f.stem+'-'+f.suffix[1:].lower()+'-processed'
+                        fd,temporary=tempfile.mkstemp(prefix='.oll-',suffix='.partial.mp4',dir=folder);os.close(fd);tmp=Path(temporary)
+                        actual=encode_clean_video(f,tmp,keep,video,audio,ff,probe,progress,check)
+                        check()
+                        # Make sure the source did not change while being analyzed.
+                        current=f.stat()
+                        if f'{current.st_size}:{current.st_mtime_ns}'!=sig:raise RuntimeError('The recording changed while processing; original retained.')
+                        n=1
+                        while True:
+                            target=folder/(stem+('' if n==1 else f' ({n})')+'.mp4')
+                            try:
+                                with target.open('xb'):pass
+                                break
+                            except FileExistsError:n+=1
+                        try:os.replace(tmp,target)
+                        except OSError:
+                            try:target.unlink()
+                            except OSError:pass
+                            raise
+                        tmp=None;entry={'sig':sig,'output':target.relative_to(out).as_posix()};counts['processed']+=1
+                        self.events.put(('log',f'Processed · {key} · removed approximately {max(0,duration-actual):.1f} sec'))
+                    history[key]=entry
+                    try:
+                        t=log.with_suffix('.tmp');t.write_text(json.dumps(history,indent=2),encoding='utf-8');os.replace(t,log)
+                    except OSError as e:self.events.put(('log',f'Warning · Could not save completion history: {e}'))
+                    progress(100)
+                except BatchCancelled:raise
                 except Exception as e:
-                    counts['failed']+=1;self.events.put(('log',f'Not processed · {f.name}: {e}'))
-                    if tmp and tmp.exists():tmp.unlink()
-                finally:self.events.put(('progress',100*(i+1)/len(files)))
-        except Exception as e:self.events.put(('log',str(e)))
-        finally:self.events.put(('done',' · '.join(f'{v} {k}' for k,v in counts.items())))
+                    counts['failed']+=1;self.events.put(('log',f'Not processed · {key}: {str(e).strip()[-1000:]}'));progress(100)
+                finally:
+                    if tmp is not None:
+                        try:tmp.unlink()
+                        except OSError:pass
+        except BatchCancelled:stopped=True
+        except Exception as e:self.events.put(('log','Not processed · '+str(e)));counts['failed']+=1
+        finally:self.events.put(('done',('Stopped · ' if stopped else '')+' · '.join(f'{v} {k}' for k,v in counts.items())))
     def poll(self):
         try:
             while True:
@@ -169,7 +353,7 @@ class ProcessApp(tk.Frame):
                 elif k=='progress':self.bar['value']=v;self.overall.set(f'{v:.0f}%')
                 elif k=='file':self.file_bar['value']=v;self.file_pct.set(f'{v:.0f}%')
                 elif k=='log':self.log.config(state='normal');self.log.insert('end',v+'\n','error' if v.startswith('Not processed') else 'skip' if v.startswith('Skipped') else 'ok');self.log.see('end');self.log.config(state='disabled')
-                elif k=='done':self.busy=False;self.start.config(state='normal');self.choose_btn.config(state='normal');self.status.set(v)
+                elif k=='done':self.busy=False;self.start.config(state='normal');self.stop_btn.config(state='disabled');self.choose_btn.config(state='normal');self.source_entry.configure(state='normal');self.recursive_btn.configure(state='normal');self.recheck_btn.configure(state='normal');self.status.set(v)
         except queue.Empty:pass
         self.after_id=self.after(150,self.poll)
     def dispose(self):
@@ -377,7 +561,7 @@ class Suite(tk.Tk):
         p=self.folder
         if self.current:
             if self.kind=='tape':p=Path(self.current.folder.get())
-            elif self.kind=='disc':p=Path(self.current.dest.get())
+            elif self.kind=='disc':p=self.current.last_output or Path(self.current.dest.get())
             elif self.kind=='process':p=Path(self.current.folder.get())/'Processed'
         try:
             p.mkdir(parents=True,exist_ok=True)
