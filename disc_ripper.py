@@ -62,7 +62,8 @@ def scan(root):
     if os.name=='nt' and len(str(root))<=3:
         try:
             audio_tracks=native_cd.tracks(root)
-        except OSError:
+        except OSError as exc:
+            if any(p.suffix.lower()=='.cda' for p in root.iterdir()):raise exc
             audio_tracks=None
         if audio_tracks:
             try:
@@ -270,6 +271,31 @@ class App(Embedded):
         if not self.name.get().strip():
             messagebox.showerror('File name required','Enter a file name at the top of the window.'); self.name_entry.focus_set(); return
         self.start_scan(rip_after=True)
+    def audio_options(self,items,name):
+        dialog=tk.Toplevel(self); dialog.title('Audio export'); dialog.transient(self); dialog.geometry('650x520'); dialog.configure(bg=PANEL)
+        mode=tk.StringVar(value='merge'); result=[]; entries=[]
+        self.label(dialog,f'{len(items)} audio tracks / files detected',16).pack(anchor='w',padx=16,pady=12)
+        for value,label in [('merge','One audio file'),('separate','Separate audio tracks')]:
+            ttk.Radiobutton(dialog,text=label,value=value,variable=mode).pack(anchor='w',padx=16,pady=4)
+        footer=tk.Frame(dialog,bg=PANEL); footer.pack(side='bottom',fill='x',padx=16,pady=12)
+        area=tk.Frame(dialog,bg=PANEL); area.pack(fill='both',expand=True,padx=16,pady=8)
+        canvas=tk.Canvas(area,bg=PANEL,highlightthickness=0); scroll=ttk.Scrollbar(area,orient='vertical',command=canvas.yview); canvas.configure(yscrollcommand=scroll.set); scroll.pack(side='right',fill='y'); canvas.pack(side='left',fill='both',expand=True)
+        rows=tk.Frame(canvas,bg=PANEL); window=canvas.create_window((0,0),window=rows,anchor='nw'); rows.bind('<Configure>',lambda e:canvas.configure(scrollregion=canvas.bbox('all'))); canvas.bind('<Configure>',lambda e:canvas.itemconfigure(window,width=e.width)); rows.columnconfigure(1,weight=1)
+        for i,(kind,path) in enumerate(items):
+            self.label(rows,f'Track {i+1:02}',12).grid(row=i,column=0,sticky='w',pady=5)
+            var=tk.StringVar(value=f'{name} - Track {i+1:02}'); entry=ttk.Entry(rows,textvariable=var,font=('Segoe UI',12)); entry.grid(row=i,column=1,sticky='ew',padx=8,pady=5); entries.append((var,entry))
+        def toggle(*args):
+            for var,entry in entries:entry.configure(state='normal' if mode.get()=='separate' else 'disabled')
+        mode.trace_add('write',toggle); toggle()
+        def accept():
+            names=[re.sub(r'[<>:\x22/\\|?*\x00-\x1f]','_',v.get()).strip(' .') for v,e in entries] if mode.get()=='separate' else [name]
+            names=[re.sub(r'(?i)\.mp3$','',n).strip(' .') for n in names]
+            if any(not n for n in names) or len(set(n.casefold() for n in names))!=len(names):
+                messagebox.showerror('Check names','Enter a different, non-empty name for every track.',parent=dialog); return
+            result.append((mode.get(),names)); dialog.destroy()
+        ttk.Button(footer,text='Cancel',command=dialog.destroy).pack(side='right'); ttk.Button(footer,text='Start ripping',style='Gold.TButton',command=accept).pack(side='left',fill='x',expand=True,padx=(0,8))
+        dialog.grab_set(); self.wait_window(dialog); return result[0] if result else None
+
     def rip_scanned(self):
         if self.busy or not self.scanned:return
         if self.preview_proc is not None:raise ValueError('Wait for the preview to finish.')
@@ -288,6 +314,11 @@ class App(Embedded):
         if (os.name=='nt' and ctypes.windll.kernel32.GetDriveTypeW(str(dest.anchor))==5) or (sys.platform=='darwin' and (dest==root.resolve() or root.resolve() in dest.parents)):raise ValueError('Optical drives are read-only in this application. Choose a hard drive or network folder.')
         if (audio_only or any(k in ('Video','DVD title set','Audio CD track','Mac audio CD track') for k,p in items)) and not ff:raise ValueError('FFmpeg is missing. Run the installation script or put ffmpeg.exe in the bin folder.')
         if any(k=='DVD title set' for k,p in items) and not hb:raise ValueError('HandBrakeCLI is missing. Run the installation script or put HandBrakeCLI.exe in the bin folder.')
+        mode,names='merge',[name]
+        if audio_only:
+            options=self.audio_options(items,name)
+            if options is None:return
+            mode,names=options
         dest.mkdir(parents=True,exist_ok=True); self.progress.configure(mode='determinate',value=0)
         if any(k=='DVD title set' for k,p in items):items=[next((k,p) for k,p in items if k=='DVD title set')]
         def work():
@@ -301,7 +332,15 @@ class App(Embedded):
                         listed=[int(re.search(r'\d+',p.stem).group()) for k,p in items if k=='Audio CD track']
                         if listed!=sorted(toc):raise IOError('Audio track list changed or is incomplete. Rescan the disc.')
                     with tempfile.TemporaryDirectory(prefix='oll-audio-') as td:
-                        temp=Path(td); joined=temp/'joined.wav'
+                        temp=Path(td); joined=temp/'joined.wav'; outputs=[]
+                        def encode(source,frames,stem,index):
+                            out=stage/f'audio-{index:03}.mp3'
+                            self.command([ff,'-nostdin','-n','-i',str(source),'-map_metadata','-1','-c:a','libmp3lame','-b:a','320k',str(out)])
+                            verified=temp/'verified.wav'
+                            self.command([ff,'-nostdin','-v','error','-xerror','-n','-i',str(out),'-ac','2','-ar','44100','-c:a','pcm_s16le',str(verified)])
+                            with wave.open(str(verified),'rb') as reader:
+                                if abs(reader.getnframes()-frames)>2205:raise IOError('MP3 duration does not match extracted audio.')
+                            verified.unlink(); outputs.append((out,stem))
                         with wave.open(str(joined),'wb') as combined:
                             combined.setparams((2,2,44100,0,'NONE','not compressed'))
                             for i,(kind,p) in enumerate(items):
@@ -315,29 +354,25 @@ class App(Embedded):
                                 with wave.open(str(part),'rb') as reader:
                                     if (reader.getnchannels(),reader.getsampwidth(),reader.getframerate())!=(2,2,44100) or not reader.getnframes():raise IOError('Invalid or empty audio track.')
                                     frames=reader.getnframes()
-                                    if kind=='Audio CD track' and frames!=(toc[track][1]-toc[track][0])*588:
-                                        raise IOError(f'Track {track} is incomplete.')
-                                    expected_frames+=frames
-                                    copied=0
+                                    if kind=='Audio CD track' and frames!=(toc[track][1]-toc[track][0])*588:raise IOError(f'Track {track} is incomplete.')
+                                    expected_frames+=frames; copied=0
                                     while True:
                                         self.check(); data=reader.readframes(65536)
                                         if not data:break
-                                        combined.writeframesraw(data); copied+=len(data)//4
+                                        if mode=='merge':combined.writeframesraw(data)
+                                        copied+=len(data)//4
                                     if copied!=frames:raise IOError(f'Incomplete audio: {p.name}')
+                                if mode=='separate':encode(part,frames,names[i],i)
                                 part.unlink()
-                        out=stage/(name+'.mp3')
-                        self.events.put(('progress',(95,'Saving combined audio')))
-                        self.command([ff,'-nostdin','-n','-i',str(joined),'-map_metadata','-1','-c:a','libmp3lame','-b:a','320k',str(out)])
-                        if not out.is_file() or not out.stat().st_size:raise IOError('Audio export is empty.')
-                        self.events.put(('progress',(97,'Verifying complete audio')))
-                        verified=temp/'verified.wav'
-                        self.command([ff,'-nostdin','-v','error','-xerror','-n','-i',str(out),'-ac','2','-ar','44100','-c:a','pcm_s16le',str(verified)])
-                        with wave.open(str(verified),'rb') as reader:
-                            if abs(reader.getnframes()-expected_frames)>2205:raise IOError('Combined MP3 duration does not match all extracted tracks.')
-                        self.check()
-                        try:publish_file(out,dest,name,'.mp3')
-                        except OSError as e:raise RuntimeError('Audio is ready, but the destination could not be written. Copy the finished MP3 from the local folder below. You do not need to rip the disc again.') from e
-                    stage.rmdir(); self.events.put(('audio_done',(dest,total,expected_frames/44100))); return
+                        if mode=='merge':encode(joined,expected_frames,name,0)
+                        self.events.put(('progress',(97,'Transferring verified audio')))
+                        for out,stem in outputs:
+                            self.check()
+                            # Keep intended names in local recovery folder as well.
+                            local=publish_file(out,stage,stem,'.mp3')
+                            try:publish_file(local,dest,stem,'.mp3')
+                            except OSError as e:raise RuntimeError('Audio is ready, but the destination could not be written. Remaining audio is in the local folder below.') from e
+                    stage.rmdir(); self.events.put(('audio_done',(dest,total,expected_frames/44100,mode))); return
                 for i,(kind,p) in enumerate(items):
                     self.check(); self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}'))); rel=p.relative_to(root); out=stage/rel
                     if kind not in ('DVD title set','Audio CD track'):out.parent.mkdir(parents=True,exist_ok=True)
@@ -627,7 +662,7 @@ class App(Embedded):
                     self.progress.stop(); self.progress.configure(mode='determinate')
                     pct,label,titlepct,self.fps,self.eta=v; self.percent=pct; self.last_update=time.monotonic(); self.progress.configure(value=pct); self.status.configure(text=f'{label} • {titlepct:.1f}%'); self.request_live_frame(titlepct)
                 elif k=='audio_done':
-                    dest,count,seconds=v; self.last_output=dest; self.percent=100; self.progress.configure(value=100); self.status.configure(text=f'Completed: {count} audio tracks/files'); self.set_busy(False); messagebox.showinfo('Disc complete',f'{count} audio tracks/files combined • {clock(seconds)}\n\nFiles saved to:\n{dest}')
+                    dest,count,seconds,mode=v; self.last_output=dest; self.percent=100; self.progress.configure(value=100); self.status.configure(text=f'Completed: {count} audio tracks/files'); self.set_busy(False); messagebox.showinfo('Disc complete',f'{count} audio tracks/files exported ({mode}) • {clock(seconds)}\n\nFiles saved to:\n{dest}')
                 elif k=='done':self.last_output=v;self.percent=100;self.progress.configure(value=100);self.status.configure(text='Completed successfully');self.set_busy(False);messagebox.showinfo('Disc complete',f'Files saved to:\n{v}')
                 elif k=='error':self.status.configure(text='Unable to read or export disc');self.set_busy(False);messagebox.showerror('Disc needs attention',v)
                 elif k=='partial':self.last_output=v
