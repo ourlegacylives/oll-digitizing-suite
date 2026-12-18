@@ -309,7 +309,7 @@ class App(Embedded):
                                 part=temp/'part.wav'
                                 if kind=='Audio CD track':
                                     track=int(re.search(r'\d+',p.stem).group())
-                                    native_cd.extract(root,track,part,self.check,lambda fraction:self.events.put(('progress',(90*(i+fraction)/total,f'Reading track {track:02}'))))
+                                    native_cd.extract(root,track,part,self.check,lambda fraction:self.events.put(('progress',(90*(i+fraction)/total,f'Reading track {track:02} ({i+1} of {total})'))))
                                 else:
                                     self.command([ff,'-nostdin','-y','-i',str(p),'-map','0:a:0','-vn','-ac','2','-ar','44100','-c:a','pcm_s16le',str(part)])
                                 with wave.open(str(part),'rb') as reader:
@@ -337,7 +337,7 @@ class App(Embedded):
                         self.check()
                         try:publish_file(out,dest,name,'.mp3')
                         except OSError as e:raise RuntimeError('Audio is ready, but the destination could not be written. Copy the finished MP3 from the local folder below. You do not need to rip the disc again.') from e
-                    stage.rmdir(); self.events.put(('done',dest)); return
+                    stage.rmdir(); self.events.put(('audio_done',(dest,total,expected_frames/44100))); return
                 for i,(kind,p) in enumerate(items):
                     self.check(); self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}'))); rel=p.relative_to(root); out=stage/rel
                     if kind not in ('DVD title set','Audio CD track'):out.parent.mkdir(parents=True,exist_ok=True)
@@ -584,7 +584,12 @@ class App(Embedded):
                     self.scanned,self.items,rip_after=v; self.tree.delete(*self.tree.get_children());
                     for kind,p in self.items:self.tree.insert('', 'end',values=(kind,str(p.relative_to(self.scanned))))
                     self.summary.configure(text=f'{len(self.items)} items found • Ready to rip'); self.status.configure(text='Ready to rip'); self.set_busy(False)
-                    if rip_after:self.after_idle(self.rip_scanned)
+                    if rip_after:
+                        audio_items=[(kind,p) for kind,p in self.items if kind in ('Audio CD track','Mac audio CD track','Audio file')]
+                        if len(audio_items)==1 and not any(kind in ('Video','DVD title set') for kind,p in self.items):
+                            if not messagebox.askyesno('Confirm audio track count','Only ONE audio track/file was detected.\n\nDoes this disc really contain only one audio track?\n\nChoose No if it contains more tracks. Nothing will be exported.'):
+                                self.status.configure(text='Stopped — track count needs checking'); continue
+                        self.after_idle(self.rip_scanned)
                     elif self.items:
                         first=next((i for i,(kind,p) in enumerate(self.items) if kind in ('Video','Photo','DVD title set')),None)
                         if first is not None:
@@ -621,6 +626,8 @@ class App(Embedded):
                 elif k=='live':
                     self.progress.stop(); self.progress.configure(mode='determinate')
                     pct,label,titlepct,self.fps,self.eta=v; self.percent=pct; self.last_update=time.monotonic(); self.progress.configure(value=pct); self.status.configure(text=f'{label} • {titlepct:.1f}%'); self.request_live_frame(titlepct)
+                elif k=='audio_done':
+                    dest,count,seconds=v; self.last_output=dest; self.percent=100; self.progress.configure(value=100); self.status.configure(text=f'Completed: {count} audio tracks/files'); self.set_busy(False); messagebox.showinfo('Disc complete',f'{count} audio tracks/files combined • {clock(seconds)}\n\nFiles saved to:\n{dest}')
                 elif k=='done':self.last_output=v;self.percent=100;self.progress.configure(value=100);self.status.configure(text='Completed successfully');self.set_busy(False);messagebox.showinfo('Disc complete',f'Files saved to:\n{v}')
                 elif k=='error':self.status.configure(text='Unable to read or export disc');self.set_busy(False);messagebox.showerror('Disc needs attention',v)
                 elif k=='partial':self.last_output=v

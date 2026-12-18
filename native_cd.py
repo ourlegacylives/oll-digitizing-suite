@@ -1,7 +1,7 @@
 """Read-only Windows CD-DA extraction using documented CDROM IOCTLs."""
 import ctypes as C
 from ctypes import wintypes as W
-import os, struct, wave, time
+import os, struct, wave, time, uuid
 from contextlib import contextmanager
 
 @contextmanager
@@ -35,8 +35,34 @@ def parse_toc(data):
         raise OSError('Invalid audio track start.')
     return {t:(start,rows[i+1][2]) for i,(t,flags,start) in enumerate(rows[:-1]) if not flags}
 
+def mci_track_count(root):
+    # Independent Windows multimedia track count; unavailable on some drives.
+    if os.name != 'nt': return None
+    fn=C.WinDLL('winmm').mciSendStringW
+    fn.argtypes=[W.LPCWSTR,W.LPWSTR,W.UINT,W.HWND]; fn.restype=W.DWORD
+    alias='ollcd'+uuid.uuid4().hex
+    def send(command):
+        buf=C.create_unicode_buffer(128)
+        if fn(command,buf,len(buf),None): raise OSError('Windows multimedia CD query failed.')
+        return buf.value.strip()
+    try:
+        send(f'open {str(root)[:2]} type cdaudio alias {alias} shareable')
+    except OSError: return None
+    try:
+        return int(send(f'status {alias} number of tracks'))
+    except (OSError,ValueError): return None
+    finally:
+        try: send(f'close {alias}')
+        except OSError: pass
+
 def tracks(root):
-    with drive(root) as io: return parse_toc(io(0x24000,b'',804))
+    with drive(root) as io:
+        data=io(0x24000,b'',804)
+        toc=parse_toc(data)
+    count=mci_track_count(root)
+    if count is not None and count != data[3]-data[2]+1:
+        raise OSError(f'CD track count mismatch: drive table reports {data[3]-data[2]+1}, Windows multimedia reports {count}. No incomplete export will be saved.')
+    return toc
 
 def extract(root,track,target,check,progress):
     with drive(root) as io:
