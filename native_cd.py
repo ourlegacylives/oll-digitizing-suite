@@ -27,7 +27,13 @@ def parse_toc(data):
     rows=[]
     for i in range(n+1):
         r=data[4+i*8:12+i*8]; m,s,f=r[5:8]; rows.append((r[2],r[1]&4,(m*60+s)*75+f-150))
-    return {t:(start,rows[i+1][2]) for i,(t,flags,start) in enumerate(rows[:-1]) if not flags and start>=0 and rows[i+1][2]>start}
+    if [r[0] for r in rows[:-1]] != list(range(first,last+1)) or rows[-1][0]!=0xAA:
+        raise OSError('CD table of contents has missing or invalid track numbers.')
+    if any(a[2]>=b[2] for a,b in zip(rows,rows[1:])):
+        raise OSError('CD table of contents has invalid track boundaries.')
+    if any(start<0 for _,flags,start in rows[:-1] if not flags):
+        raise OSError('Invalid audio track start.')
+    return {t:(start,rows[i+1][2]) for i,(t,flags,start) in enumerate(rows[:-1]) if not flags}
 
 def tracks(root):
     with drive(root) as io: return parse_toc(io(0x24000,b'',804))

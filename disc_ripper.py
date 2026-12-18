@@ -21,12 +21,18 @@ def publish_file(source,dest,stem,suffix):
     while True:
         target=dest/(stem+('' if n==1 else f' ({n})')+suffix)
         try:
-            with target.open('xb'):pass
+            dst=target.open('xb')
         except FileExistsError:
             n+=1; continue
-        try:source.replace(target)
+        try:
+            with dst, source.open('rb') as src:
+                shutil.copyfileobj(src,dst,1024*1024)
+            if target.stat().st_size!=source.stat().st_size:raise IOError('Transferred file size does not match.')
         except Exception:
-            target.unlink(); raise
+            try:target.unlink()
+            except OSError:pass
+            raise
+        source.unlink()
         return target
 
 def drives():
@@ -56,8 +62,15 @@ def scan(root):
     if os.name=='nt' and len(str(root))<=3:
         try:
             audio_tracks=native_cd.tracks(root)
-            if audio_tracks: return [('Audio CD track',root/f'Track{n:02}.cda') for n in audio_tracks]
-        except OSError: pass
+        except OSError:
+            audio_tracks=None
+        if audio_tracks:
+            try:
+                visible={int(re.search(r'\d+',p.stem).group()) for p in root.iterdir() if p.suffix.lower()=='.cda' and re.search(r'\d+',p.stem)}
+            except OSError: visible=set()
+            if visible-set(audio_tracks):
+                raise OSError('The drive reports fewer audio tracks than Windows Explorer. Reinsert the disc and retry.')
+            return [('Audio CD track',root/f'Track{n:02}.cda') for n in sorted(audio_tracks)]
     if not root.is_dir(): raise ValueError('The disc cannot be read. Insert a disc, wait a few seconds, and scan again.')
     # Check the DVD directory first; avoid traversing unrelated damaged files.
     entries=list(root.iterdir())
@@ -278,9 +291,15 @@ class App(Embedded):
         dest.mkdir(parents=True,exist_ok=True); self.progress.configure(mode='determinate',value=0)
         if any(k=='DVD title set' for k,p in items):items=[next((k,p) for k,p in items if k=='DVD title set')]
         def work():
-            stage=Path(tempfile.mkdtemp(prefix=name+' - incomplete - ',dir=dest)); failures=[]; total=len(items)
+            stage=Path(tempfile.mkdtemp(prefix='OLL-disc-')); failures=[]; total=len(items)
             try:
                 if audio_only:
+                    expected_frames=0
+                    toc=None
+                    if any(k=='Audio CD track' for k,p in items):
+                        toc=native_cd.tracks(root)
+                        listed=[int(re.search(r'\d+',p.stem).group()) for k,p in items if k=='Audio CD track']
+                        if listed!=sorted(toc):raise IOError('Audio track list changed or is incomplete. Rescan the disc.')
                     with tempfile.TemporaryDirectory(prefix='oll-audio-') as td:
                         temp=Path(td); joined=temp/'joined.wav'
                         with wave.open(str(joined),'wb') as combined:
@@ -295,16 +314,29 @@ class App(Embedded):
                                     self.command([ff,'-nostdin','-y','-i',str(p),'-map','0:a:0','-vn','-ac','2','-ar','44100','-c:a','pcm_s16le',str(part)])
                                 with wave.open(str(part),'rb') as reader:
                                     if (reader.getnchannels(),reader.getsampwidth(),reader.getframerate())!=(2,2,44100) or not reader.getnframes():raise IOError('Invalid or empty audio track.')
+                                    frames=reader.getnframes()
+                                    if kind=='Audio CD track' and frames!=(toc[track][1]-toc[track][0])*588:
+                                        raise IOError(f'Track {track} is incomplete.')
+                                    expected_frames+=frames
+                                    copied=0
                                     while True:
                                         self.check(); data=reader.readframes(65536)
                                         if not data:break
-                                        combined.writeframesraw(data)
+                                        combined.writeframesraw(data); copied+=len(data)//4
+                                    if copied!=frames:raise IOError(f'Incomplete audio: {p.name}')
                                 part.unlink()
-                        out=stage/'combined.mp3'
+                        out=stage/(name+'.mp3')
                         self.events.put(('progress',(95,'Saving combined audio')))
                         self.command([ff,'-nostdin','-n','-i',str(joined),'-map_metadata','-1','-c:a','libmp3lame','-b:a','320k',str(out)])
                         if not out.is_file() or not out.stat().st_size:raise IOError('Audio export is empty.')
-                        self.check(); publish_file(out,dest,name,'.mp3')
+                        self.events.put(('progress',(97,'Verifying complete audio')))
+                        verified=temp/'verified.wav'
+                        self.command([ff,'-nostdin','-v','error','-xerror','-n','-i',str(out),'-ac','2','-ar','44100','-c:a','pcm_s16le',str(verified)])
+                        with wave.open(str(verified),'rb') as reader:
+                            if abs(reader.getnframes()-expected_frames)>2205:raise IOError('Combined MP3 duration does not match all extracted tracks.')
+                        self.check()
+                        try:publish_file(out,dest,name,'.mp3')
+                        except OSError as e:raise RuntimeError('Audio is ready, but the destination could not be written. Copy the finished MP3 from the local folder below. You do not need to rip the disc again.') from e
                     stage.rmdir(); self.events.put(('done',dest)); return
                 for i,(kind,p) in enumerate(items):
                     self.check(); self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}'))); rel=p.relative_to(root); out=stage/rel
