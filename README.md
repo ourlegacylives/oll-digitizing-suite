@@ -182,3 +182,41 @@ Windows optical drive must be used to validate hardware behavior.
 The regression suite uses synthetic MP4 files and simulated DVD reader
 failures. Actual HandBrake/Windows optical-drive behavior must be tested
 on a ripping station.
+
+### Tape save and recovery (v2.0.25)
+
+Finish & Save checks each MKV capture segment for an actual decoded picture.
+Empty, header-only or unreadable reconnect segments no longer block other
+playable segments. If blue/black cleanup or trimmed encoding fails, the
+app attempts to save the available video without those edits (including
+paused sections). Where multiple recoverable clips exist, it normalizes
+the formats and joins them. Output is checked for a playable video frame,
+duration and audio when FFprobe is installed. Missing audio or unreadable
+segments are reported; an empty or entirely unreadable capture is not
+reported as successful. If joining fails, the individually encoded clips
+and original recordings are retained for review.
+
+A successful recovery with any warning displays **Saved — please review**.
+Check the footage for missing sections, blank screens or audio issues
+before delivery. The original MKV captures are kept in OLL Recovery.
+The folder also holds recovery reports and, when a final save fails,
+intermediate recoverable clips and diagnostics.
+
+To recover a previously failed recording:
+
+1. Open Tape Digitizing on the computer where it was captured.
+2. Choose the original destination folder and click **Recover recording**.
+3. Select one original MKV from OLL Recovery, using the file modification
+   time to identify the failed tape. OLL automatically gathers other
+   same-session UUID-numbered MKVs in order; it does not join files from
+   different recordings. The new version also stores the recording name
+   in a small JSON file for future recovery.
+4. Choose the recovered MP4's filename. Manual recovery preserves all
+   playable footage without blank-screen or pause removal. Existing
+   recordings are never overwritten.
+
+This is a salvage mechanism, not a guarantee that missing frames can be
+reconstructed. If no original segment contains decodable video, the
+tape needs to be captured again. Test on one capture station before
+deploying to all stations. Synthetic FFmpeg tests exercise header-only
+segments, cleanup failure, partial recovery, and multi-segment joining.

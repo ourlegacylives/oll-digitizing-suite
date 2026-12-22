@@ -1,7 +1,7 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
-import subprocess as sp, threading, queue, shutil, re, os, json, time, uuid, sys
+import subprocess as sp, threading, queue, shutil, re, os, json, time, uuid, sys, tempfile, math
 import numpy as np
 from embedded import silent_black_ranges
 from PIL import Image, ImageTk
@@ -102,16 +102,16 @@ def capture(exe,source,raw,stop,events):
         detail=raw.with_suffix('.log').read_text(errors='replace')[-3500:]
         raise RuntimeError('Capture stopped unexpectedly. Check that OBS is closed and the selected picture and sound sources are correct.\n\nTechnical details:\n'+detail)
 
-def intervals(raw,pauses,events):
+def intervals(raw,pauses,events,exe=None):
     # Analyze actual recorded timestamps, not preview timing. Keep short blue flashes.
     runs=[]; start=None; end=0; step=1/30
     # Use the existing FFmpeg executable instead of PyAV. Sample at 10 fps.
     step=0.1
-    exe=ffmpeg()
+    exe=exe or ffmpeg()
     if not exe: raise RuntimeError('FFmpeg is required to save recordings.')
     import tempfile
     with tempfile.TemporaryFile() as log:
-        with sp.Popen([exe,'-v','error','-i',str(raw),'-map','0:v:0','-vf','fps=10,scale=160:120','-an','-pix_fmt','rgb24','-f','rawvideo','pipe:1'],stdout=sp.PIPE,stderr=log,creationflags=FLAGS) as proc:
+        with sp.Popen([exe,'-nostdin','-v','error','-i',str(raw),'-map','0:v:0','-vf','fps=10,scale=160:120','-an','-pix_fmt','rgb24','-c:v','rawvideo','-threads:v','1','-f','rawvideo','pipe:1'],stdout=sp.PIPE,stderr=log,creationflags=FLAGS) as proc:
             i=0
             while True:
                 data=proc.stdout.read(160*120*3)
@@ -125,8 +125,10 @@ def intervals(raw,pauses,events):
                     start=None
                 if i%100==0: events.put(('status',f'Checking footage… {int(t//60)} min'))
                 i+=1
-            if proc.wait()!=0:
-                log.seek(0); raise RuntimeError('Could not analyze recording: '+log.read().decode(errors='replace')[-2000:])
+            code=proc.wait()
+            log.seek(0);details=log.read().decode(errors='replace')
+            if code or details.strip() or not i:
+                raise RuntimeError('Could not analyze recording: '+(details[-2000:] or 'No decoded video frames.'))
         if start is not None and end-start>=.6: runs.append((start,end))
     events.put(('status','Checking extended black screens and audio…'))
     runs.extend((max(0,a+.2),min(end,b-.2)) for a,b in silent_black_ranges(raw,exe))
@@ -138,70 +140,253 @@ def intervals(raw,pauses,events):
     if end>pos: keep.append((pos,end))
     return keep
 
-def export(exe,raw,out,pauses,events):
-    keep=intervals(raw,pauses,events)
-    if not keep: raise RuntimeError('No usable footage found. The original capture is kept for review.')
-    # Each piece uses identical encoding settings, then joins without another encode.
-    parts=[]
-    for i,(a,b) in enumerate(keep):
-        part=raw.parent/f'{raw.stem}-part-{i}.mp4'; parts.append(part)
-        events.put(('status',f'Saving footage… {i+1} of {len(keep)}'))
-        cmd=[exe,'-v','error','-y','-ss',str(a),'-i',str(raw),'-t',str(b-a),'-vf','bwdif=mode=send_frame:parity=auto:deint=interlaced,scale=trunc(iw*sar/2)*2:ih,setsar=1','-c:v','libx264','-preset','veryfast','-crf','18','-pix_fmt','yuv420p','-c:a','aac','-b:a','256k','-ar','48000',str(part)]
-        sp.run(cmd,check=True,creationflags=FLAGS,capture_output=True)
-    listing=raw.parent/f'{raw.stem}-join.txt'; listing.write_text(''.join(f"file '{p.name}'\n" for p in parts),encoding='utf-8')
-    temp=out.with_name(out.stem+'.'+uuid.uuid4().hex+'.partial.mp4')
-    sp.run([exe,'-v','error','-f','concat','-safe','0','-i',str(listing),'-c','copy','-movflags','+faststart',str(temp)],check=True,creationflags=FLAGS,capture_output=True)
-    if not temp.stat().st_size: raise RuntimeError('Saved file is empty.')
-    # Windows rename refuses existing destinations.
-    if out.exists(): raise RuntimeError('A file with this name already exists. Recovery files were kept.')
-    temp.rename(out)
-    for p in parts+[listing]: p.unlink(missing_ok=True)
+class NoUsableFootage(RuntimeError):
+    """A readable recording contained only removed blank or paused footage."""
+
+class UnreadableRecording(RuntimeError):
+    """No usable decoded picture could be obtained."""
+
+def record_detail(log,text):
+    with log.open('a',encoding='utf-8') as f:f.write(str(text)+'\n')
+
+def probe_tool(exe):
+    name='ffprobe.exe' if os.name=='nt' else 'ffprobe'
+    neighbor=Path(exe).with_name(name)
+    return str(neighbor) if neighbor.is_file() else shutil.which('ffprobe')
+
+def media_info(exe,path):
+    probe=probe_tool(exe)
+    if not probe:return None
+    result=sp.run([probe,'-v','error','-show_streams','-show_format','-of','json',str(path)],capture_output=True,text=True,errors='replace',timeout=35,creationflags=FLAGS)
+    if result.returncode:raise RuntimeError('Media could not be inspected: '+result.stderr[-1000:])
+    return json.loads(result.stdout)
+
+def seconds(value):
+    try:
+        n=float(value)
+        return n if math.isfinite(n) and n>0 else None
+    except (TypeError,ValueError):return None
+
+def video_sample(exe,path,at=None):
+    # Header-only MKV files can have a video stream and nonzero size but
+    # contain no video packets at all. Require a real decoded frame.
+    args=[exe,'-nostdin','-v','error']
+    if at is not None:args+=['-ss',str(at)]
+    args+=['-i',str(path),'-map','0:v:0','-an','-frames:v','1','-vf','scale=32:32','-pix_fmt','rgb24','-c:v','rawvideo','-threads:v','1','-f','rawvideo','pipe:1']
+    try:
+        result=sp.run(args,capture_output=True,timeout=60,creationflags=FLAGS)
+    except (OSError,sp.TimeoutExpired) as e:
+        raise UnreadableRecording(f'Picture could not be checked: {e}') from e
+    if result.returncode or len(result.stdout)!=32*32*3:
+        detail=result.stderr.decode(errors='replace')[-1000:]
+        raise UnreadableRecording('No decodable video frame: '+detail)
+    return True
+
+def verify_saved(exe,path,expected=None):
+    if not path.is_file() or path.stat().st_size==0:raise RuntimeError('Saved file is empty.')
+    video_sample(exe,path)
+    info=media_info(exe,path)
+    if info is None:return None,False
+    streams=info.get('streams',[])
+    video=next((x for x in streams if x.get('codec_type')=='video'),None)
+    if video is None or video.get('codec_name')!='h264':raise RuntimeError('Saved file has no H.264 picture.')
+    duration=seconds(video.get('duration')) or seconds(info.get('format',{}).get('duration'))
+    if not duration:raise RuntimeError('Saved video has no valid duration.')
+    if expected and abs(duration-expected)>min(12,max(1.5,expected*.02)):
+        raise RuntimeError(f'Saved video duration differs from the intended footage ({duration:.1f}s vs {expected:.1f}s).')
+    if duration>3:video_sample(exe,path,max(0,duration-2))
+    return duration,any(x.get('codec_type')=='audio' for x in streams)
+
+def run_save(args,log):
+    result=sp.run(args,creationflags=FLAGS,capture_output=True)
+    detail=result.stderr.decode(errors='replace').strip()
+    if detail:record_detail(log,detail[-12000:])
+    if result.returncode:raise RuntimeError('FFmpeg could not save this video. See the recovery log.')
+    return bool(detail)
+
+def publish_recording(source,out):
+    # Never replace an existing customer recording. The source is a fully
+    # verified temporary file. A hard link avoids a second large copy.
+    try:os.link(source,out)
+    except FileExistsError:raise RuntimeError('A file with this name already exists. Choose a different name.')
+    except OSError:
+        created=False
+        try:
+            with out.open('xb') as dst:
+                created=True
+                with source.open('rb') as src:shutil.copyfileobj(src,dst,1024*1024)
+            if out.stat().st_size!=source.stat().st_size:raise RuntimeError('Transferred file is incomplete.')
+        except BaseException:
+            if created:out.unlink(missing_ok=True)
+            raise
+
+SAVE_FILTER='bwdif=mode=send_frame:parity=auto:deint=interlaced,scale=trunc(iw*sar/2)*2:ih,setsar=1'
+NORMAL_FILTER='scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30'
+
+def encode_piece(exe,raw,out,log,span=None,normalize=False):
+    args=[exe,'-nostdin','-v','error','-n']
+    if span:args+=['-ss',str(span[0])]
+    args+=['-i',str(raw),'-map','0:v:0','-map','0:a:0?']
+    if span:args+=['-t',str(span[1]-span[0])]
+    args+=['-vf',NORMAL_FILTER if normalize else SAVE_FILTER,'-c:v','libx264','-preset','veryfast','-crf','18','-pix_fmt','yuv420p','-c:a','aac','-b:a','256k','-ar','48000']
+    if normalize:args+=['-ac','2']
+    args+=['-movflags','+faststart',str(out)]
+    errors=run_save(args,log)
+    duration,has_audio=verify_saved(exe,out,span[1]-span[0] if span else None)
+    try:
+        source_info=media_info(exe,raw)
+        if source_info and any(x.get('codec_type')=='audio' for x in source_info.get('streams',[])) and not has_audio:
+            errors=True;record_detail(log,'Source audio was not present in the saved clip.')
+    except Exception as exc:
+        # A damaged or unfinished master can have recoverable frames even
+        # when metadata inspection fails.
+        errors=True;record_detail(log,f'Original metadata could not be checked: {exc}')
+    return duration,has_audio,errors
+
+def join_clips(exe,clips,out,work,log):
+    # Only paths generated in our own work folder reach the concat list.
+    listing=work/(uuid.uuid4().hex+'-join.txt')
+    listing.write_text(''.join(f"file '{p.name}'\n" for p in clips),encoding='utf-8')
+    expected=[]
+    for p in clips:
+        duration,_=verify_saved(exe,p)
+        if duration:expected.append(duration)
+    trouble=run_save([exe,'-nostdin','-v','error','-n','-f','concat','-safe','0','-i',str(listing),'-c','copy','-movflags','+faststart',str(out)],log)
+    verify_saved(exe,out,sum(expected) if len(expected)==len(clips) else None)
+    return trouble
+
+def export(exe,raw,out,pauses,events,work,log,untrimmed=False):
+    # Return warnings rather than discarding playable footage because an
+    # optional cleanup stage failed. Preserve the source even after success.
+    video_sample(exe,raw)
+    warnings=[]
+    keep=None
+    if not untrimmed:
+        try:keep=intervals(raw,pauses,events,exe)
+        except Exception as exc:
+            record_detail(log,f'{raw.name}: blank-screen analysis failed: {exc}')
+            warnings.append('Blank-screen cleanup failed; footage was saved without cleanup (including any pauses).')
+    if keep==[]:raise NoUsableFootage('Only blank or paused footage was found.')
+    if keep is not None:
+        try:
+            clips=[];trouble=False
+            for i,span in enumerate(keep):
+                events.put(('status',f'Saving footage… {i+1} of {len(keep)}'))
+                part=work/(uuid.uuid4().hex+'.mp4')
+                _,_,problem=encode_piece(exe,raw,part,log,span)
+                trouble|=problem;clips.append(part)
+            if len(clips)==1:
+                clips[0].rename(out);verify_saved(exe,out)
+            else:trouble|=join_clips(exe,clips,out,work,log)
+            if trouble:warnings.append('Some decoding or audio warnings occurred; review the saved footage.')
+            return warnings
+        except Exception as exc:
+            record_detail(log,f'{raw.name}: trimmed export failed: {exc}')
+            out.unlink(missing_ok=True)
+            warnings.append('Trimmed export failed; footage was saved without cleanup (including any pauses).')
+    events.put(('status','Saving available footage without cleanup…'))
+    _,_,trouble=encode_piece(exe,raw,out,log)
+    if trouble:warnings.append('Some decoding or audio warnings occurred; review the saved footage.')
+    return warnings
+
+def finalize_recording(exe,segments,out,events,untrimmed=False):
+    """Recover all playable segments; never allow an empty reconnect file to
+    block other recordings. Leave original segments and diagnostics intact."""
+    recovery=out.parent/'OLL Recovery';recovery.mkdir(exist_ok=True)
+    work=Path(tempfile.mkdtemp(prefix='save-',dir=recovery))
+    log=work/'Recovery report.txt';warnings=[];outputs=[];blank=0;failed=0
+    if untrimmed:warnings.append('Manual recovery: footage is untrimmed and may include pauses or blank screens.')
+    if not probe_tool(exe):warnings.append('FFprobe is unavailable: duration and audio verification were limited.')
+    record_detail(log,'Recording: '+str(out))
+    for i,(raw,pauses) in enumerate(segments):
+        events.put(('status',f'Checking recording segment {i+1} of {len(segments)}…'))
+        target=work/(uuid.uuid4().hex+'.mp4')
+        try:
+            notes=export(exe,raw,target,pauses,events,work,log,untrimmed)
+            for note in notes:
+                if note not in warnings:warnings.append(note)
+            outputs.append(target)
+        except NoUsableFootage as exc:
+            blank+=1;record_detail(log,f'{raw.name}: {exc}')
+        except Exception as exc:
+            failed+=1;record_detail(log,f'{raw.name}: not usable: {exc}')
+            events.put(('status','One segment could not be read — checking remaining footage…'))
+    if failed:warnings.append(f'{failed} capture segment(s) could not be saved. Review for missing footage.')
+    if not outputs:
+        raise RuntimeError(f'No playable footage could be saved. {failed} unreadable segment(s), {blank} blank/paused segment(s). Originals retained.\nDetails: {log}')
+    final=work/'final.mp4'
+    if len(outputs)==1:
+        outputs[0].rename(final)
+    else:
+        normalized=[]
+        # Standardize video and audio before concat, including silence for
+        # segments with no audio stream (explicitly reported to the operator).
+        for i,p in enumerate(outputs):
+            events.put(('status',f'Joining recovered footage… {i+1} of {len(outputs)}'))
+            n=work/(uuid.uuid4().hex+'.mp4')
+            duration,has_audio=verify_saved(exe,p)
+            try:
+                if has_audio or duration is None:
+                    _,_,trouble=encode_piece(exe,p,n,log,normalize=True)
+                else:
+                    trouble=run_save([exe,'-nostdin','-v','error','-n','-i',str(p),'-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-map','0:v:0','-map','1:a:0','-t',str(duration),'-vf',NORMAL_FILTER,'-c:v','libx264','-preset','veryfast','-crf','18','-pix_fmt','yuv420p','-c:a','aac','-b:a','256k','-ar','48000','-ac','2',str(n)],log)
+                    verify_saved(exe,n,duration)
+                    if 'One recovered segment had no audio; silence was added for that segment.' not in warnings:warnings.append('One recovered segment had no audio; silence was added for that segment.')
+                verify_saved(exe,n,duration)
+                normalized.append(n)
+                if trouble and 'Some decoding or audio warnings occurred; review the saved footage.' not in warnings:warnings.append('Some decoding or audio warnings occurred; review the saved footage.')
+            except Exception as exc:
+                record_detail(log,f'Joining segment {i+1} failed: {exc}')
+                raise RuntimeError('Playable clips were recovered but could not be joined. Original captures and individual saved clips are retained.\nDetails: '+str(log)) from exc
+        if join_clips(exe,normalized,final,work,log):warnings.append('The final join reported warnings; review the saved footage.')
+    _,has_audio=verify_saved(exe,final)
+    if probe_tool(exe) and not has_audio:warnings.append('The saved recording has no audio stream. Review the original capture.')
+    publish_recording(final,out)
+    # A successful publication must not be reported as a failed save merely
+    # because writing a diagnostic report or cleaning temporary files fails.
+    try:
+        for warning in warnings:record_detail(log,warning)
+        if warnings:
+            report=recovery/(work.name+'-report.txt')
+            shutil.copyfile(log,report)
+        shutil.rmtree(work,ignore_errors=True)
+    except OSError:
+        warnings.append('Temporary recovery files were retained; the video was saved.')
+    return warnings
 
 def recover_recording(exe,source,raw,out,stop,events,pauses,started):
-    segments=[]; interruptions=0; attempt=0
+    segments=[];interruptions=0;attempt=0
     while not stop.is_set():
-        part=raw.with_name(f'{raw.stem}-{attempt:04d}.mkv'); attempt+=1
+        part=raw.with_name(f'{raw.stem}-{attempt:04d}.mkv');attempt+=1
         offset=time.monotonic()-started
-        try:
-            capture(exe,source,part,stop,events)
+        try:capture(exe,source,part,stop,events)
         except Exception as exc:
             interruptions+=1
             events.put(('reconnecting','Reconnect capture card — unplug and plug it back in if needed. Retrying automatically…'))
             with open(raw.with_suffix('.interruptions.txt'),'a',encoding='utf-8') as log:
                 log.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} — {exc}\n')
-        if part.exists() and part.stat().st_size>0:
+        if part.exists():
             segments.append((part,offset,time.monotonic()-started))
-        if not stop.is_set(): stop.wait(3)
-    if not segments: raise RuntimeError('No recording was captured. Check the capture card.')
-    outputs=[]
-    for i,(part,offset,end) in enumerate(segments):
-        events.put(('status',f'Checking recovered segment {i+1} of {len(segments)}…'))
-        local=[(max(0,a-offset),min(end,b)-offset) for a,b in pauses if b>offset and a<end]
-        target=part.with_suffix('.mp4')
-        try: export(exe,part,target,local,events)
-        except RuntimeError as exc:
-            if str(exc).startswith('No usable footage found'): continue
-            raise
-        outputs.append(target)
-    if not outputs: raise RuntimeError('No usable footage found. Original segments were retained.')
-    listing=raw.with_suffix('.join.txt'); listing.write_text(''.join(f"file '{p.name}'\n" for p in outputs),encoding='utf-8')
-    temp=out.with_name(out.stem+'.'+uuid.uuid4().hex+'.partial.mp4')
-    # Normalize recovered clips before joining; capture formats can change after reconnect.
-    normalized=[]
-    for p in (outputs if len(outputs)>1 else []):
-        n=p.with_name(p.stem+'-normalized.mp4')
-        sp.run([exe,'-v','error','-y','-i',str(p),'-vf','scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30','-c:v','libx264','-preset','veryfast','-crf','18','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2',str(n)],check=True,creationflags=FLAGS,capture_output=True)
-        normalized.append(n)
-    if len(outputs)==1:
-        shutil.copyfile(outputs[0],temp)
-    else:
-        listing.write_text(''.join(f"file '{p.name}'\n" for p in normalized),encoding='utf-8')
-        sp.run([exe,'-v','error','-f','concat','-safe','0','-i',str(listing),'-c','copy','-movflags','+faststart',str(temp)],check=True,creationflags=FLAGS,capture_output=True)
-    if out.exists(): raise RuntimeError('Destination already exists; recovery files retained.')
-    temp.rename(out)
-    for p in outputs+normalized+[listing]: p.unlink(missing_ok=True)
-    return interruptions
+        if not stop.is_set():stop.wait(3)
+    # Pauses can span multiple segments; recompute from final pause list
+    # below using saved offsets rather than guessing during capture.
+    if not segments:raise RuntimeError('No recording was captured. Check the capture card.')
+    warnings=finalize_recording(exe,[(part,[(max(0,a-offset),min(end,b)-offset) for a,b in pauses if b>offset and a<end]) for part,offset,end in segments],out,events)
+    if interruptions:warnings.insert(0,f'{interruptions} capture interruption(s). Review for missing footage.')
+    return warnings
 
+def recovery_segments(selected):
+    # Older OLL captures use a UUID and four (or more) digit segment index.
+    # Choose a single original, then join only that exact recording session.
+    selected=Path(selected)
+    match=re.fullmatch(r'([0-9a-f]{32})-(\d{4,})\.mkv',selected.name,re.I)
+    if not match:return [selected]
+    pattern=re.compile(re.escape(match[1])+r'-(\d{4,})\.mkv',re.I)
+    found=[]
+    for p in selected.parent.iterdir():
+        m=pattern.fullmatch(p.name)
+        if m and p.is_file():found.append((int(m[1]),p))
+    return [p for _,p in sorted(found)]
 def obs_connect(password):
     import websocket, hashlib, base64
     ws=websocket.create_connection('ws://127.0.0.1:4455',timeout=5)
@@ -255,7 +440,7 @@ def obs_record(exe,password,out,stop,events):
         if not obs_request(ws,'GetRecordStatus')['outputActive']:raise RuntimeError('OBS is no longer recording. Original file remains in OBS recording folder.')
         path=Path(obs_request(ws,'StopRecord')['outputPath']);owned=False
         if not path.is_file():raise RuntimeError('OBS recording not found: '+str(path))
-        export(exe,path,out,[],events)
+        return finalize_recording(exe,[(path,[])],out,events)
     finally:
         ws.close()
         if owned:events.put(('status','Check OBS: recording may still be active. Original footage is retained.'))
@@ -270,7 +455,7 @@ class App(Embedded):
         s=ttk.Style(self); s.theme_use('clam'); s.configure('TButton',background=FIELD,foreground=WHITE,padding=(12,9),font=('Segoe UI',12)); s.configure('Gold.TButton',background=GOLD,foreground=BG,font=('Segoe UI',15,'bold'),padding=(12,10)); s.map('Gold.TButton',background=[('disabled','#766343'),('active','#ffd078')]); s.map('TButton',background=[('disabled','#293344'),('active','#40516b')],foreground=[('disabled','#9ba9bd'),('active',WHITE),('!disabled',WHITE)]); s.map('Gold.TButton',foreground=[('disabled','#d1c6b2'),('!disabled',BG)]); s.configure('TEntry',fieldbackground=FIELD,foreground=WHITE,insertcolor=WHITE,padding=9); s.configure('TCombobox',padding=8)
         h=tk.Frame(self,bg=NAVY,padx=18,pady=6); h.pack(fill='x'); self.logo=tk.PhotoImage(file=str(ROOT/'logo.png')).subsample(2); self.iconphoto(True,self.logo); tk.Label(h,image=self.logo,bg=NAVY).pack(side='left'); t=tk.Frame(h,bg=NAVY); t.pack(side='left',padx=15); self.label(t,'OUR LEGACY LIVES',11,GOLD,NAVY).pack(anchor='w'); self.label(t,'Tape Digitizing',26,WHITE,NAVY).pack(anchor='w')
         body=tk.Frame(self,bg=BG,padx=16,pady=8); body.pack(fill='both',expand=True)
-        top=tk.Frame(body,bg=PANEL,padx=12,pady=6); top.pack(fill='x'); self.folder=tk.StringVar(value=self.cfg.get('folder',str(Path.home()/'Videos'))); self.name=tk.StringVar(value=time.strftime('Tape %Y-%m-%d %H-%M')); self.label(top,'Recording name',13).grid(row=0,column=0,sticky='w'); ttk.Entry(top,textvariable=self.name,font=('Segoe UI',14)).grid(row=0,column=1,sticky='ew',padx=12); ttk.Button(top,text='Choose folder',command=self.choose).grid(row=1,column=0,sticky='w',pady=4); self.label(top,self.folder.get(),11,MUTED,textvariable=self.folder).grid(row=1,column=1,sticky='w',padx=12); top.columnconfigure(1,weight=1); ttk.Button(top,text='Open folder',command=self.open_folder).grid(row=1,column=2,sticky='e')
+        top=tk.Frame(body,bg=PANEL,padx=12,pady=6); top.pack(fill='x'); self.folder=tk.StringVar(value=self.cfg.get('folder',str(Path.home()/'Videos'))); self.name=tk.StringVar(value=time.strftime('Tape %Y-%m-%d %H-%M')); self.label(top,'Recording name',13).grid(row=0,column=0,sticky='w'); ttk.Entry(top,textvariable=self.name,font=('Segoe UI',14)).grid(row=0,column=1,sticky='ew',padx=12); ttk.Button(top,text='Choose folder',command=self.choose).grid(row=1,column=0,sticky='w',pady=4); self.label(top,self.folder.get(),11,MUTED,textvariable=self.folder).grid(row=1,column=1,sticky='w',padx=12); top.columnconfigure(1,weight=1); ttk.Button(top,text='Open folder',command=self.open_folder).grid(row=1,column=2,sticky='e');self.recover_button=ttk.Button(top,text='Recover recording',command=self.recover_saved);self.recover_button.grid(row=0,column=2,sticky='e')
         self.preview_holder=tk.Frame(body,bg='black',height=80); self.preview_holder.pack_propagate(False); self.preview=tk.Label(self.preview_holder,bg='black',fg=WHITE,text='Connecting to capture card…',font=('Segoe UI',15)); self.preview.place(relwidth=1,relheight=1)
         self.status=tk.StringVar(value='Ready to digitize'); self.label(body,'',16,GOLD,BG,textvariable=self.status).pack(anchor='w'); self.clock=tk.StringVar(value=''); self.label(body,'',12,MUTED,BG,textvariable=self.clock).pack(anchor='w')
         bar=tk.Frame(body,bg=BG); bar.pack(fill='x',pady=10); self.start=ttk.Button(bar,text='Start Digitizing',style='Gold.TButton',command=self.begin); self.start.pack(side='left',fill='x',expand=True); self.pause=ttk.Button(bar,text='Pause',command=self.toggle,state='disabled'); self.pause.pack(side='left',padx=8); self.finish=ttk.Button(bar,text='Finish & Save',command=self.end,state='disabled'); self.finish.pack(side='left'); self.cancel_stop=ttk.Button(bar,text='Keep recording',command=self.cancel_auto,state='disabled');self.cancel_stop.pack(side='left',padx=6); self.settings=ttk.Button(bar,text='Setup',command=self.setup); self.settings.pack(side='right',padx=(8,0)); bar.pack_forget(); bar.pack(side='bottom',fill='x',pady=(6,0)); self.preview_holder.pack(fill='both',expand=True,pady=6); self.protocol('WM_DELETE_WINDOW',self.close); self.after(33,self.poll); self.after(300,self.restart_preview)
@@ -374,17 +559,51 @@ class App(Embedded):
             if out.exists():raise ValueError('That recording already exists. Choose another name.')
             if shutil.disk_usage(folder).free<2*1024**3:raise ValueError('Not enough free space. Choose another folder.')
             recovery=folder/'OLL Recovery';recovery.mkdir(exist_ok=True);raw=recovery/(uuid.uuid4().hex+'.mkv');self.savecfg()
+            if not obs:
+                raw.with_suffix('.recording.json').write_text(json.dumps({'name':name,'started':time.strftime('%Y-%m-%d %H:%M:%S')}),encoding='utf-8')
         except Exception as e:messagebox.showerror('Cannot start',str(e));return
         if not self.stop_preview():messagebox.showerror('Camera busy','Wait a moment and try again.');return
-        self.blank_since=None;self.seen_picture=False;self.auto_cancelled=False;self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg.get('video',''),self.cfg.get('audio',''));
+        self.blank_since=None;self.seen_picture=False;self.auto_cancelled=False;self.busy=True;self.recording=True;self.stop.clear();self.pauses=[];self.paused=None;self.started=time.monotonic();self.start.config(state='disabled');self.settings.config(state='disabled');self.recover_button.config(state='disabled');self.pause.config(state='normal');self.finish.config(state='normal');self.status.set('Waiting for picture…');source=source_name(self.cfg.get('video',''),self.cfg.get('audio',''));
         if obs:self.pause.config(state='disabled');self.status.set('Connecting to OBS…')
         def work():
             try:
-                interruptions=0
-                if obs:obs_record(self.exe,self.obs_password,out,self.stop,self.events)
-                else:interruptions=recover_recording(self.exe,source,raw,out,self.stop,self.events,self.pauses,self.started)
-                self.events.put(('done',str(out)+(f'\n\nCapture interruptions: {interruptions}. Review for missing footage. Original segments retained.' if interruptions else '')))
+                if obs:warnings=obs_record(self.exe,self.obs_password,out,self.stop,self.events)
+                else:warnings=recover_recording(self.exe,source,raw,out,self.stop,self.events,self.pauses,self.started)
+                self.save_result(out,warnings)
             except Exception as e:self.events.put(('error',str(e)+'\nRecovery location: '+str(raw.parent)))
+        threading.Thread(target=work,daemon=True).start()
+    def save_result(self,out,warnings):
+        if warnings:
+            self.events.put(('review',str(out)+'\n\nSaved — please review the recording.\n'+'\n'.join(warnings)+'\nOriginal recordings are retained.'))
+        else:self.events.put(('done',str(out)))
+    def recover_saved(self):
+        if self.busy:return
+        if not self.exe:messagebox.showerror('Recovery','Install FFmpeg before recovering recordings.');return
+        folder=Path(self.folder.get());recovery=folder/'OLL Recovery'
+        selected=filedialog.askopenfilename(title='Choose an original recording segment',initialdir=str(recovery if recovery.is_dir() else folder),filetypes=[('Original recordings','*.mkv *.mp4 *.mov'),('All files','*.*')],parent=self)
+        if not selected:return
+        clips=recovery_segments(Path(selected))
+        from tkinter import simpledialog
+        suggested=self.name.get()
+        match=re.fullmatch(r'([0-9a-f]{32})-\d{4,}\.mkv',Path(selected).name,re.I)
+        if match:
+            try:
+                metadata=json.loads((Path(selected).parent/(match[1]+'.recording.json')).read_text(encoding='utf-8'))
+                if isinstance(metadata.get('name'),str):suggested=metadata['name']
+            except (OSError,ValueError):pass
+        name=simpledialog.askstring('Recover recording',f'{len(clips)} segment(s) found. Enter the name for the recovered video. Blank screens and pauses will be retained.',initialvalue=suggested,parent=self)
+        if name is None:return
+        name=name.strip()
+        if name.lower().endswith('.mp4'):name=name[:-4].rstrip()
+        if not name or re.search(r'[<>:"/\\|?*]',name) or name.endswith(('.', ' ')):
+            messagebox.showerror('Recording name','Enter a valid recording name.');return
+        out=folder/(name+'.mp4')
+        if out.exists():messagebox.showerror('Recording exists','Choose a different recording name.');return
+        if not self.stop_preview():messagebox.showerror('Camera busy','Wait a moment, then try again.');return
+        self.busy=True;self.recording=False;self.start.config(state='disabled');self.settings.config(state='disabled');self.recover_button.config(state='disabled');self.status.set('Recovering original recording…')
+        def work():
+            try:self.save_result(out,finalize_recording(self.exe,[(p,[]) for p in clips],out,self.events,untrimmed=True))
+            except Exception as exc:self.events.put(('error',str(exc)+'\nOriginal recording kept in '+str(Path(selected).parent)))
         threading.Thread(target=work,daemon=True).start()
     def cancel_auto(self):
         self.auto_cancelled=True;self.blank_since=None;self.cancel_stop.config(state='disabled');self.status.set('Automatic stop disabled for this recording')
@@ -425,9 +644,9 @@ class App(Embedded):
                 elif k=='status':
                     if v.startswith('Picture delayed'):self.blank_since=None
                     self.status.set(v)
-                elif k in ('done','error'):
-                    self.busy=False;self.recording=False;self.start.config(state='normal');self.settings.config(state='normal');self.pause.config(state='disabled',text='Pause');self.finish.config(state='disabled');self.status.set('Saved successfully' if k=='done' else 'Recording needs attention');(messagebox.showinfo if k=='done' else messagebox.showerror)('Tape Digitizing',v)
-                    if k=='done':self.name.set('')
+                elif k in ('done','review','error'):
+                    self.busy=False;self.recording=False;self.start.config(state='normal');self.settings.config(state='normal');self.recover_button.config(state='normal');self.pause.config(state='disabled',text='Pause');self.finish.config(state='disabled');self.status.set('Saved successfully' if k=='done' else 'Saved — please review' if k=='review' else 'Recording needs attention');(messagebox.showinfo if k=='done' else messagebox.showwarning if k=='review' else messagebox.showerror)('Tape Digitizing',v)
+                    if k in ('done','review'):self.name.set('')
                     self.restart_preview()
         except queue.Empty:pass
         if self.busy and self.recording:self.clock.set('Elapsed: '+time.strftime('%H:%M:%S',time.gmtime(time.monotonic()-self.started)))

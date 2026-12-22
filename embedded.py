@@ -30,10 +30,11 @@ def silent_black_ranges(path, exe='ffmpeg', progress=lambda x:None, duration=Non
     import tempfile
     with tempfile.TemporaryFile() as log:
         p=subprocess.Popen(cmd[:-3]+['-progress','pipe:1','-nostats']+cmd[-3:],stdout=subprocess.PIPE,stderr=log,text=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        for line in p.stdout:
-            if duration and line.startswith('out_time_us='):
-                try: progress(min(99,100*int(line.split('=',1)[1])/1e6/duration))
-                except ValueError: pass
+        with p.stdout:
+            for line in p.stdout:
+                if duration and line.startswith('out_time_us='):
+                    try: progress(min(99,100*int(line.split('=',1)[1])/1e6/duration))
+                    except ValueError: pass
         if p.wait(): raise RuntimeError('Blank-screen analysis failed; original retained.')
         log.seek(0); s=log.read().decode(errors='replace')
     progress(100)
