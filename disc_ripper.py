@@ -1,6 +1,7 @@
 import base64
 import native_cd
 import wave
+import math
 import plistlib
 import os, sys, shutil, subprocess, threading, queue, tempfile, traceback, ctypes, re, json, time
 from pathlib import Path
@@ -52,10 +53,10 @@ def reserve_album_folder(dest,name):
 def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
     # Give every verified file its requested name locally before attempting NAS
     # writes. Keep the verified local set until all copies have succeeded.
-    ready=stage/'Verified';ready.mkdir()
+    ready=stage/'Verified';ready.mkdir(exist_ok=True)
     files=[]
     for source,stem in outputs:
-        check();files.append(publish_file(source,ready,stem,'.mp3',check=check))
+        check();files.append(source if source.parent==ready else publish_file(source,ready,stem,'.mp3',check=check))
     grouped=mode=='separate' and len(files)>1
     folder=reserve_album_folder(dest,name) if grouped else dest
     written=[]
@@ -80,6 +81,114 @@ def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
     try:ready.rmdir()
     except OSError:pass
     return folder
+
+def publish_disc_outputs(outputs,dest,name,check=lambda:None):
+    """Publish only explicitly verified outputs; preserve data-disc paths.
+
+    Each output is (staged path, relative output path, is_video). A group is
+    reserved atomically and completed files are retained locally until every
+    destination copy succeeds.
+    """
+    if not outputs:raise RuntimeError('No complete files to export.')
+    grouped=len(outputs)>1
+    folder=reserve_album_folder(dest,name) if grouped else dest
+    written=[];created_dirs=[]
+    try:
+        for source,relative,is_video in outputs:
+            check()
+            relative=Path(relative)
+            if relative.is_absolute() or not relative.name or '..' in relative.parts:
+                raise ValueError('Unsafe disc file path.')
+            parent=folder
+            if grouped:
+                for part in relative.parts[:-1]:
+                    parent=parent/safe_export_name(part)
+                    if not parent.exists():
+                        parent.mkdir();created_dirs.append(parent)
+                stem=relative.stem
+            else:
+                stem=name if is_video else relative.stem
+            written.append(publish_file(source,parent,stem,relative.suffix,remove_source=False,check=check))
+        check()
+    except BaseException:
+        for target in reversed(written):
+            try:target.unlink()
+            except OSError:pass
+        for directory in reversed(created_dirs):
+            try:directory.rmdir()
+            except OSError:pass
+        if grouped:
+            try:folder.rmdir()
+            except OSError:pass
+        raise
+    for source,_,_ in outputs:
+        try:source.unlink()
+        except OSError:pass
+    return folder
+
+def positive_seconds(value):
+    try:
+        result=float(value)
+        return result if math.isfinite(result) and result>0 else None
+    except (TypeError,ValueError):return None
+
+def hb_duration(value):
+    if not isinstance(value,dict):return None
+    ticks=positive_seconds(value.get('Ticks'))
+    if ticks:return ticks/90000
+    try:return positive_seconds(float(value.get('Hours',0))*3600+float(value.get('Minutes',0))*60+float(value.get('Seconds',0)))
+    except (ValueError,TypeError):return None
+
+def title_chapters(title):
+    durations=[hb_duration(ch.get('Duration')) for ch in title.get('ChapterList',[]) if isinstance(ch,dict)]
+    return durations if durations and all(durations) and len(durations)==len(title.get('ChapterList',[])) else []
+
+def close_duration(actual,expected):
+    return abs(actual-expected)<=min(30,max(1.0,min(3.0,expected*.10),expected*.03))
+
+def stream_duration(stream):
+    seconds=positive_seconds(stream.get('duration'))
+    if seconds:return seconds
+    try:
+        a,b=str(stream['time_base']).split('/')
+        return positive_seconds(float(stream['duration_ts'])*float(a)/float(b))
+    except (KeyError,TypeError,ValueError,ZeroDivisionError):return None
+
+def dvd_duration_check(info,title):
+    """Reject genuinely shortened output; reconcile inconsistent DVD metadata
+    only when independent chapter boundaries corroborate the complete video."""
+    video=next((v for v in info.get('streams',[]) if v.get('codec_type')=='video' and v.get('codec_name')=='h264'),{})
+    actual=stream_duration(video) or positive_seconds(info.get('format',{}).get('duration'))
+    expected=hb_duration(title.get('Duration'))
+    chapters=title_chapters(title)
+    if not expected and chapters:expected=sum(chapters)
+    if not actual or not expected:raise RuntimeError('DVD duration could not be verified.')
+    if close_duration(actual,expected):return actual
+    if len(chapters)>1 and close_duration(actual,sum(chapters)):
+        # Only accept a modest title-vs-chapter metadata discrepancy, and
+        # require real chapter markers matching every source chapter.
+        observed=info.get('chapters',[])
+        try:
+            starts=[float(c['start_time']) for c in observed]
+            ends=[float(c['end_time']) for c in observed]
+            measured=[end-start for start,end in zip(starts,ends)]
+            valid=(len(measured)==len(chapters) and abs(starts[0])<=1.0
+                and all(abs(starts[i]-ends[i-1])<=1.0 for i in range(1,len(starts)))
+                and close_duration(ends[-1],actual)
+                and all(a>0 and close_duration(a,b) for a,b in zip(measured,chapters)))
+        except (ValueError,TypeError,KeyError,IndexError):valid=False
+        if valid and abs(expected-sum(chapters))<=min(60,max(5,expected*.08)):
+            return actual
+    raise RuntimeError(f'DVD title duration mismatch: expected {clock(expected)}, exported {clock(actual)}. The video may be incomplete and needs review.')
+
+def same_dvd_title(original,alternative):
+    if original.get('Index')!=alternative.get('Index'):return False
+    a,b=hb_duration(original.get('Duration')),hb_duration(alternative.get('Duration'))
+    if not a or not b or not close_duration(a,b):return False
+    oc,ac=title_chapters(original),title_chapters(alternative)
+    if oc and ac and (len(oc)!=len(ac) or not all(close_duration(x,y) for x,y in zip(oc,ac))):return False
+    return True
+
 
 def drives():
     if os.name=='nt':
@@ -289,7 +398,7 @@ class App(Embedded):
         self.launch(work)
     def check(self):
         if self.stop.is_set():raise Cancelled()
-    def command(self,args,report=None):
+    def command(self,args,report=None,log_path=None):
         self.check()
         with tempfile.TemporaryDirectory() as td, (Path(td)/'engine.log').open('wb') as log, (Path(td)/'engine.log').open('rb') as reader:
             p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)); self.proc=p
@@ -308,7 +417,11 @@ class App(Embedded):
                     if data:report(data.decode(errors='replace'))
                 if p.returncode:
                     reader.seek(0,2); reader.seek(max(0,reader.tell()-4000)); raise RuntimeError('Conversion failed.\n'+reader.read().decode(errors='replace'))
-            finally:self.proc=None
+            finally:
+                self.proc=None
+                if log_path is not None:
+                    log.flush()
+                    shutil.copyfile(Path(td)/'engine.log',log_path)
 
     def start_rip(self):
         if self.busy:return
@@ -350,9 +463,7 @@ class App(Embedded):
         if not items:raise ValueError('There are no files selected for export.')
         cd_tracks=[(k,p) for k,p in items if k in ('Audio CD track','Mac audio CD track')]
         if cd_tracks:items=cd_tracks
-        audio_files=[(k,p) for k,p in items if k=='Audio file']
-        audio_only=bool(cd_tracks) or (bool(audio_files) and not any(k in ('Video','DVD title set','Photo') for k,p in items))
-        if audio_only and not cd_tracks:items=audio_files
+        audio_only=bool(cd_tracks)
         if audio_only:
             items.sort(key=lambda item: [int(x) if x.isdigit() else x.casefold() for x in re.split(r'(\d+)',str(item[1]))])
         name=re.sub(r'(?i)\.(mp3|wav|mp4)$','',name).strip(' .') or 'Video'
@@ -360,6 +471,7 @@ class App(Embedded):
         if (os.name=='nt' and ctypes.windll.kernel32.GetDriveTypeW(str(dest.anchor))==5) or (sys.platform=='darwin' and (dest==root.resolve() or root.resolve() in dest.parents)):raise ValueError('Optical drives are read-only in this application. Choose a hard drive or network folder.')
         if (audio_only or any(k in ('Video','DVD title set','Audio CD track','Mac audio CD track') for k,p in items)) and not ff:raise ValueError('FFmpeg is missing. Run the installation script or put ffmpeg.exe in the bin folder.')
         if any(k=='DVD title set' for k,p in items) and not hb:raise ValueError('HandBrakeCLI is missing. Run the installation script or put HandBrakeCLI.exe in the bin folder.')
+        if any(k=='DVD title set' for k,p in items) and not executable('ffprobe'):raise ValueError('FFprobe is required to verify DVD exports. Run Install tools.')
         mode,names='merge',[name]
         if audio_only and len(items)>1:
             options=self.audio_options(items,name)
@@ -378,15 +490,16 @@ class App(Embedded):
                         listed=[int(re.search(r'\d+',p.stem).group()) for k,p in items if k=='Audio CD track']
                         if listed!=sorted(toc):raise IOError('Audio track list changed or is incomplete. Rescan the disc.')
                     with tempfile.TemporaryDirectory(prefix='oll-audio-') as td:
-                        temp=Path(td); joined=temp/'joined.wav'; outputs=[]
+                        temp=Path(td); joined=temp/'joined.wav'; outputs=[]; unreadable=[]
+                        ready=stage/'Verified';ready.mkdir()
                         def encode(source,frames,stem,index):
-                            out=stage/f'audio-{index:03}.mp3'
+                            out=temp/f'audio-{index:03}.mp3'
                             self.command([ff,'-nostdin','-n','-i',str(source),'-map_metadata','-1','-c:a','libmp3lame','-b:a','320k',str(out)])
                             verified=temp/'verified.wav'
                             self.command([ff,'-nostdin','-v','error','-xerror','-n','-i',str(out),'-ac','2','-ar','44100','-c:a','pcm_s16le',str(verified)])
                             with wave.open(str(verified),'rb') as reader:
                                 if abs(reader.getnframes()-frames)>2205:raise IOError('MP3 duration does not match extracted audio.')
-                            verified.unlink(); outputs.append((out,stem))
+                            verified.unlink(); named=publish_file(out,ready,stem,'.mp3',check=self.check);outputs.append((named,stem))
                         with wave.open(str(joined),'wb') as combined:
                             combined.setparams((2,2,44100,0,'NONE','not compressed'))
                             for i,(kind,p) in enumerate(items):
@@ -394,7 +507,18 @@ class App(Embedded):
                                 part=temp/'part.wav'
                                 if kind=='Audio CD track':
                                     track=int(re.search(r'\d+',p.stem).group())
-                                    native_cd.extract(root,track,part,self.check,lambda fraction:self.events.put(('progress',(90*(i+fraction)/total,f'Reading track {track:02} ({i+1} of {total})'))))
+                                    try:
+                                        native_cd.extract(root,track,part,self.check,
+                                            lambda fraction:self.events.put(('progress',(90*(i+fraction)/total,f'Reading track {track:02} ({i+1} of {total})'))),
+                                            retry=lambda pos,n,a:self.events.put(('phase',f'Retrying track {track:02} — reading smaller blocks…')),
+                                            expected_range=toc[track])
+                                    except native_cd.DiscReadError as exc:
+                                        part.unlink(missing_ok=True)
+                                        # A merged output cannot represent a complete disc
+                                        # after even one lost sector. Separate mode can still
+                                        # recover the other intact tracks for review.
+                                        if mode!='separate':raise
+                                        unreadable.append(str(exc));continue
                                 else:
                                     self.command([ff,'-nostdin','-y','-i',str(p),'-map','0:a:0','-vn','-ac','2','-ar','44100','-c:a','pcm_s16le',str(part)])
                                 with wave.open(str(part),'rb') as reader:
@@ -410,6 +534,8 @@ class App(Embedded):
                                     if copied!=frames:raise IOError(f'Incomplete audio: {p.name}')
                                 if mode=='separate':encode(part,frames,names[i],i)
                                 part.unlink()
+                        if unreadable:
+                            raise RuntimeError(f'{len(unreadable)} audio track(s) could not be read. {len(outputs)} complete track(s) recovered. No incomplete album was exported.\n\n'+'\n'.join(unreadable))
                         if mode=='merge':encode(joined,expected_frames,name,0)
                         self.events.put(('progress',(97,'Transferring verified audio')))
                         try:published=publish_audio_outputs(outputs,stage,dest,name,mode,self.check)
@@ -417,56 +543,50 @@ class App(Embedded):
                     try:stage.rmdir()
                     except OSError:pass
                     self.events.put(('audio_done',(published,total,expected_frames/44100,mode))); return
+                outputs=[]
+                ready=stage/'Verified';ready.mkdir()
+                workdir=stage/'Attempts';workdir.mkdir()
                 for i,(kind,p) in enumerate(items):
-                    self.check(); self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}'))); rel=p.relative_to(root); out=stage/rel
-                    if kind not in ('DVD title set','Audio CD track'):out.parent.mkdir(parents=True,exist_ok=True)
+                    self.check();self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}')))
                     try:
                         if kind=='DVD title set':
-                            # HandBrake title numbers are not VTS numbers; scan once and export all detected titles.
-                            if i:continue
-                            self.dvd(hb,root,stage,automatic)
-                        elif kind=='Video':
-                            out=out.with_name(out.name+'.mp4'); self.fast_video(ff,p,out,i,total)
-                        elif kind=='Mac audio CD track':
-                            track=int(re.match(r'\d+',p.name).group()); out=stage/(f'{name}.mp3' if total==1 else f'{name} - Track {track:02}.mp3')
-                            self.command([ff,'-nostdin','-n','-i',str(p),'-c:a','libmp3lame','-b:a','320k',str(out)])
-                        elif kind=='Audio CD track':
-                            track=int(re.search(r'\d+',p.stem).group())
-                            out=stage/(f'{name}.mp3' if total==1 else f'{name} - Track {track:02}.mp3')
-                            with tempfile.TemporaryDirectory(prefix='oll-cd-') as td:
-                                wav=Path(td)/'track.wav'
-                                native_cd.extract(root,track,wav,self.check,lambda fraction:self.events.put(('progress',(100*(i+fraction*.9)/total,f'Reading track {track:02}'))))
-                                self.command([ff,'-nostdin','-n','-i',str(wav),'-c:a','libmp3lame','-b:a','320k',str(out)])
-                                if not out.is_file() or out.stat().st_size==0:raise IOError('Audio export is empty.')
+                            outputs.extend(self.dvd(hb,root,stage,automatic))
+                            continue
+                        rel=p.relative_to(root)
+                        is_video=kind=='Video'
+                        if is_video:
+                            temp_out=workdir/f'video-{i:04}.mp4'
+                            self.fast_video(ff,p,temp_out,i,total)
+                            rel=rel.with_suffix('.mp4')
                         else:
-                            with p.open('rb') as src,out.open('xb') as dst:
+                            temp_out=workdir/f'data-{i:04}.partial'
+                            with p.open('rb') as src,temp_out.open('xb') as dst:
                                 while True:
-                                    self.check(); chunk=src.read(1024*1024)
+                                    self.check();chunk=src.read(1024*1024)
                                     if not chunk:break
                                     dst.write(chunk)
-                            if out.stat().st_size!=p.stat().st_size:raise IOError('Copied file size does not match.')
+                            if temp_out.stat().st_size!=p.stat().st_size:raise IOError('Copied file size does not match.')
+                        parent=ready.joinpath(*[safe_export_name(part) for part in rel.parts[:-1]])
+                        parent.mkdir(parents=True,exist_ok=True)
+                        completed=publish_file(temp_out,parent,rel.stem,rel.suffix,check=self.check)
+                        outputs.append((completed,completed.relative_to(ready),is_video))
                     except Cancelled:raise
                     except Exception as e:failures.append(f'{p.name}: {e}')
-                if failures:raise RuntimeError('\n\n'.join(failures))
+                if failures:raise RuntimeError('Some disc items could not be verified. No incomplete disc was exported.\n\n'+'\n\n'.join(failures))
                 self.check()
-                videos=sorted(p for p in stage.rglob('*.mp4') if p.is_file())
-                for index, video in enumerate(videos,1):
-                    self.check()
-                    stem=name if len(videos)==1 else f'{name} - {index:02}'
-                    publish_file(video,dest,stem,'.mp4')
-                for item in sorted(stage.rglob('*')):
-                    if item.is_file() and item.suffix.lower()!='.partial' and (not cd_tracks or item.suffix.lower()=='.mp3'):
-                        self.check(); publish_file(item,dest,item.stem,item.suffix)
-                # Only remove empty staging directories; retain failed encoder artifacts.
-                for folder in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):
-                    try:folder.rmdir()
-                    except OSError:pass
-                try:stage.rmdir()
-                except OSError:pass
-                self.events.put(('done',dest))
+                self.events.put(('progress',(97,'Transferring verified disc files')))
+                published=publish_disc_outputs(outputs,dest,name,self.check)
+                # Staged copies are no longer needed after a successful transfer.
+                shutil.rmtree(stage,ignore_errors=True)
+                self.events.put(('done',published))
             except Cancelled:self.events.put(('partial',stage));raise
-            except Exception as e:raise RuntimeError(f'{e}\n\nIncomplete files retained in:\n{stage}') from e
-        self.launch(work)
+            except Exception as e:
+                self.events.put(('partial',stage))
+                if isinstance(e,OSError) and getattr(e,'winerror',None) in (21,23,27,1117):
+                    message=f'The disc or drive could not read a section. Clean and reinsert the disc, then try again. If other discs also fail, try another drive.\n\nDetails: {e}'
+                else:message=str(e)
+                raise RuntimeError(f'{message}\n\nRecovery folder (complete files are in Verified if available):\n{stage}\n\nClick Open output to inspect it. Do not deliver incomplete files.') from e
+        self.last_output=None;self.launch(work)
     def fast_video(self,ff,source,out,index,total):
         # Benchmark actual encoder initialization on synthetic frames, never on the disc.
         configs={
@@ -512,76 +632,119 @@ class App(Embedded):
                 if out.exists():out.rename(out.with_name(out.name+'.'+name+'.partial'))
                 self.events.put(('phase','Trying another video encoder…'))
 
+    def scan_dvd_titles(self,hb,source,reader,log):
+        args=[hb,'-i',str(source),'-t','0','--scan','--json','--previews','1',*reader]
+        with log.open('wb') as f:
+            p=subprocess.Popen(args,stdout=f,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0));self.proc=p
+            try:
+                while p.poll() is None:
+                    if self.stop.wait(.2):p.kill();p.wait();raise Cancelled()
+            finally:self.proc=None
+        raw=log.read_text(errors='replace')
+        marker=raw.find('Title Set:');start=raw.find('{',marker) if marker>=0 else -1
+        if p.returncode or start<0:raise RuntimeError('DVD titles could not be read. See '+log.name)
+        try:titles=json.JSONDecoder().raw_decode(raw[start:])[0].get('TitleList',[])
+        except (ValueError,AttributeError):raise RuntimeError('DVD scan did not return readable title information.')
+        if not titles:raise RuntimeError('No playable DVD titles found. See '+log.name)
+        return titles
+
     def dvd(self,hb,root,stage,automatic):
         self.events.put(('phase','Scanning DVD titles…'))
-        source = next((p for p in root.iterdir() if p.is_dir() and p.name.upper()=='VIDEO_TS'), root)
-        # Use the DVD video folder directly, including for the subsequent encode.
-        with tempfile.TemporaryDirectory() as td:
-            log=Path(td)/'scan.txt'
-            with log.open('wb') as f:
-                p=subprocess.Popen([hb,'-i',str(source),'-t','0','--scan','--json','--previews','1'],stdout=f,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)); self.proc=p
-                try:
-                    while p.poll() is None:
-                        if self.stop.wait(.2):p.kill();p.wait();raise Cancelled()
-                finally:self.proc=None
-            raw=log.read_text(errors='replace'); marker=raw.find('Title Set:'); start=raw.find('{',marker) if marker>=0 else -1
-            if start<0:raise RuntimeError(f'DVD titles could not be read from {source}.\n\nHandBrake details:\n{raw[-2400:]}')
-            data=json.JSONDecoder().raw_decode(raw[start:])[0]; titles=data.get('TitleList',[])
-            if not titles:raise RuntimeError(f'No playable DVD titles found in {source}.\n\nHandBrake details:\n{raw[-1800:]}')
-            for i,t in enumerate(titles):
-                idx=t['Index']; self.events.put(('live_source',(source,idx,t.get('Duration',{}).get('Ticks',0)/90000))); label=f'Ripping DVD title {i+1} of {len(titles)} (title {idx})'; self.events.put(('progress',(100*i/len(titles),label)))
-                pending=''
-                def report(chunk):
-                    nonlocal pending
-                    pending+=chunk
-                    lines=re.split(r'[\r\n]',pending); pending=lines.pop()[-8192:]
-                    for line in lines:
-                        result=hb_progress(line)
-                        if result:
-                            pct,fps,eta=result; self.events.put(('live',(100*(i+pct/100)/len(titles),label,pct,fps,eta)))
-                out=stage/f'Title {idx:02}.mp4'
-                base=[hb,'-i',str(source),'-t',str(idx),'-o',str(out),'-f','av_mp4','--all-audio','-E','av_aac','-B','192','--crop','0:0:0:0']
-                choices=self.hardware(hb) if automatic else []
-                if self.preferred_encoder in choices: choices.remove(self.preferred_encoder); choices.insert(0,self.preferred_encoder)
-                for encoder in choices+['x264']:
-                    pending=''; self.events.put(('engine',encoder))
+        source=next((p for p in root.iterdir() if p.is_dir() and p.name.upper()=='VIDEO_TS'),root)
+        work=stage/'Attempts';ready=stage/'Verified'
+        work.mkdir(exist_ok=True);ready.mkdir(exist_ok=True)
+        reader=[];alternate=None
+        try:titles=self.scan_dvd_titles(hb,source,reader,work/'dvd-scan.log')
+        except Cancelled:raise
+        except Exception:
+            self.events.put(('phase','Trying another DVD reader…'))
+            reader=['--no-dvdnav']
+            titles=self.scan_dvd_titles(hb,source,reader,work/'dvd-scan-alternate.log')
+        outputs=[];failures=[]
+        for i,t in enumerate(titles):
+            self.check();idx=t['Index'];duration=hb_duration(t.get('Duration')) or sum(title_chapters(t))
+            self.events.put(('live_source',(source,idx,duration)));label=f'Ripping DVD title {i+1} of {len(titles)} (title {idx})'
+            self.events.put(('progress',(100*i/len(titles),label)))
+            pending=''
+            def report(chunk):
+                nonlocal pending
+                pending+=chunk
+                lines=re.split(r'[\r\n]',pending);pending=lines.pop()[-8192:]
+                for line in lines:
+                    result=hb_progress(line)
+                    if result:
+                        pct,fps,eta=result;self.events.put(('live',(100*(i+pct/100)/len(titles),label,pct,fps,eta)))
+            choices=self.hardware(hb) if automatic else []
+            if self.preferred_encoder in choices:choices.remove(self.preferred_encoder);choices.insert(0,self.preferred_encoder)
+            attempts=[(reader,enc,False) for enc in choices+['x264']]
+            # Alternate DVD navigation is attempted only when normal encodes fail.
+            if not reader:attempts.append((['--no-dvdnav'],'x264',True))
+            errors=[];success=False
+            for n,(read_flags,encoder,needs_scan) in enumerate(attempts,1):
+                self.check()
+                if needs_scan:
+                    self.events.put(('phase',f'Retrying DVD title {idx} with another reader…'))
                     try:
-                        options=['-e',encoder,'-q','18' if encoder=='x264' else '20','--comb-detect','--decomb']
-                        if encoder=='x264': options+=['--encoder-preset','veryfast' if automatic else 'fast']
-                        if encoder=='qsv_h264':
-                            options+=['--encoder-preset','speed']
-                            if '--enable-hw-decoding' in self.hb_capabilities.get(hb,''): options+=['--enable-hw-decoding','qsv']
-                            if '--qsv-decoding' in self.hb_capabilities.get(hb,'') and '--enable-hw-decoding' not in options: options+=['--qsv-decoding']
-                        try:
-                            self.command(base+options,report)
-                        except RuntimeError:
-                            if '--enable-hw-decoding' not in options: raise
-                            if out.exists(): out.rename(out.with_name(out.stem+' - hardware decode attempt.partial'))
-                            self.events.put(('phase','Retrying Intel encoding with CPU decoding…'))
-                            self.command(base+options[:-2],report)
-                        self.verify_video(out,t)
-                        self.preferred_encoder=encoder
-                        break
+                        if alternate is None:
+                            alternate=self.scan_dvd_titles(hb,source,read_flags,work/'dvd-scan-alternate.log')
+                        match=next((x for x in alternate if x.get('Index')==idx),None)
+                        if not match or not same_dvd_title(t,match):
+                            raise RuntimeError('Alternate reader did not confirm the same title and duration.')
                     except Cancelled:raise
-                    except Exception:
-                        if encoder=='x264':raise
-                        if out.exists():out.rename(out.with_name(out.stem+' - failed '+encoder+'.partial'))
-                        self.events.put(('phase','Hardware encoder unavailable; trying another encoder…'))
-                        self.events.put(('progress',(100*i/len(titles),label)))
-                self.events.put(('progress',(100*(i+1)/len(titles),label+' • finished')))
+                    except Exception as e:errors.append(str(e));continue
+                pending='';self.events.put(('engine',encoder))
+                out=work/f'Title {idx:02} attempt {n}.mp4'
+                base=[hb,'-i',str(source),'-t',str(idx),'-o',str(out),'-f','av_mp4','--all-audio','-E','av_aac','-B','192','--crop','0:0:0:0','--markers',*read_flags]
+                # CPU decoding avoids several GPU-related timestamp and device
+                # failures. Hardware encoding can still be used.
+                options=['-e',encoder,'-q','18' if encoder=='x264' else '20','--comb-detect','--decomb']
+                if encoder=='x264':options+=['--encoder-preset','veryfast' if automatic else 'fast']
+                if encoder=='qsv_h264':options+=['--encoder-preset','speed']
+                log=work/f'Title {idx:02} attempt {n}.log'
+                try:
+                    self.command(base+options,report,log_path=log)
+                    self.verify_video(out,t)
+                    verified=publish_file(out,ready,f'Title {idx:02}','.mp4',check=self.check)
+                    outputs.append((verified,verified.relative_to(ready),True))
+                    self.preferred_encoder=encoder;success=True
+                    break
+                except Cancelled:raise
+                except Exception as e:
+                    errors.append(f'{encoder}: {e}')
+                    if out.exists():out.rename(out.with_suffix('.review.mp4'))
+                    self.events.put(('phase',f'Title {idx} needs another attempt…'))
+            if not success:
+                failures.append(f'Title {idx:02}: {errors[-1] if errors else "Unable to verify"}'+(f' (original: {errors[0]})' if len(errors)>1 else ''))
+            self.events.put(('progress',(100*(i+1)/len(titles),label+(' • finished' if success else ' • needs review'))))
+        if failures:
+            report=stage/'DVD recovery report.txt'
+            report.write_text(f'{len(outputs)} of {len(titles)} titles verified.\n\n'+'\n\n'.join(failures),encoding='utf-8')
+            raise RuntimeError(f'{len(outputs)} of {len(titles)} DVD titles verified. The remaining titles need review.\n'+ '\n'.join(failures[:3])+'\nSee DVD recovery report.txt for details. Verified titles are in the Verified folder; failed attempts remain separate.')
+        return outputs
+
     def verify_video(self,out,title=None):
         self.check()
-        if not out.is_file() or not out.stat().st_size: raise RuntimeError('Encoder produced no video.')
-        ff=executable('ffmpeg'); probe=executable('ffprobe')
+        if not out.is_file() or not out.stat().st_size:raise RuntimeError('Encoder produced no video.')
+        ff=executable('ffmpeg');probe=executable('ffprobe');duration=None
         if probe:
-            r=subprocess.run([probe,'-v','error','-show_streams','-show_format','-of','json',str(out)],capture_output=True,text=True,errors='replace',timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-            if r.returncode: raise RuntimeError('MP4 verification failed: '+r.stderr)
-            info=json.loads(r.stdout); streams=info.get('streams',[])
-            if not any(x.get('codec_type')=='video' and x.get('codec_name')=='h264' for x in streams): raise RuntimeError('Export has no H.264 video.')
-            if title and title.get('AudioList') and not any(x.get('codec_type')=='audio' for x in streams): raise RuntimeError('Export is missing audio.')
-            duration=float(info.get('format',{}).get('duration',0)); expected=(title or {}).get('Duration',{}).get('Ticks',0)/90000
-            if duration<=0 or (expected and abs(duration-expected)>max(3,expected*.03)): raise RuntimeError('Export duration does not match the DVD title.')
+            r=subprocess.run([probe,'-v','error','-show_streams','-show_format','-show_chapters','-of','json',str(out)],capture_output=True,text=True,errors='replace',timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            if r.returncode:raise RuntimeError('MP4 verification failed: '+r.stderr)
+            info=json.loads(r.stdout);streams=info.get('streams',[])
+            if not any(x.get('codec_type')=='video' and x.get('codec_name')=='h264' for x in streams):raise RuntimeError('Export has no H.264 video.')
+            if title and title.get('AudioList') and not any(x.get('codec_type')=='audio' for x in streams):raise RuntimeError('Export is missing audio.')
+            if title:duration=dvd_duration_check(info,title)
+            else:
+                duration=positive_seconds(info.get('format',{}).get('duration'))
+                if not duration:raise RuntimeError('Export has no playable duration.')
+        elif title:raise RuntimeError('FFprobe is required to verify DVD exports.')
         self.command([ff,'-nostdin','-v','error','-xerror','-i',str(out),'-map','0:v:0','-frames:v','1','-f','null','-'])
+        if title and duration and duration>3:
+            # Decode near the end as well; a successful zero-frame invocation
+            # does not prove that a video is present at that timestamp.
+            progress=[]
+            self.command([ff,'-nostdin','-v','error','-xerror','-ss',str(max(0,duration-2)),'-i',str(out),'-map','0:v:0','-frames:v','1','-progress','pipe:1','-nostats','-f','null','-'],progress.append)
+            if not any(int(n)>0 for n in re.findall(r'(?m)^frame=\s*(\d+)', ''.join(progress))):
+                raise RuntimeError('No decodable video frame near the expected end of the DVD title.')
     def hardware(self,hb):
         if hb in self.hb_capabilities:
             return [e for e in ('qsv_h264','nvenc_h264','vce_h264') if re.search(r'\b'+e+r'\b',self.hb_capabilities[hb])]
@@ -664,7 +827,7 @@ class App(Embedded):
                     for kind,p in self.items:self.tree.insert('', 'end',values=(kind,str(p.relative_to(self.scanned))))
                     self.summary.configure(text=f'{len(self.items)} items found • Ready to rip'); self.status.configure(text='Ready to rip'); self.set_busy(False)
                     if rip_after:
-                        audio_items=[(kind,p) for kind,p in self.items if kind in ('Audio CD track','Mac audio CD track','Audio file')]
+                        audio_items=[(kind,p) for kind,p in self.items if kind in ('Audio CD track','Mac audio CD track')]
                         if len(audio_items)==1 and not any(kind in ('Video','DVD title set') for kind,p in self.items):
                             if not messagebox.askyesno('Confirm audio track count','Only ONE audio track/file was detected.\n\nDoes this disc really contain only one audio track?\n\nChoose No if it contains more tracks. Nothing will be exported.'):
                                 self.status.configure(text='Stopped — track count needs checking'); continue

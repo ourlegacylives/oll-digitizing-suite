@@ -122,3 +122,63 @@ Install OBS Studio 28 or newer. In OBS configure a scene containing the capture 
 
 ## Validation
 Run `python -m unittest discover -s tests -v` from the project folder to test disc-folder naming, collision/cancellation handling, FFmpeg progress timeout and synthetic blank-screen processing (FFmpeg and FFprobe must be installed for media tests). Tests and README are excluded from signed updates.
+
+### Windows audio CD read recovery (v2.0.23)
+
+A Windows I/O device error (WinError 1117) indicates the drive or read
+operation could not complete. A dirty or damaged disc, a drive or USB
+connection issue, or a drive that struggles with larger raw audio reads
+may cause this. The native audio reader now retries smaller sector blocks
+and finally individual sectors. It never inserts silence or silently
+skips missing audio. Cancel remains available between read attempts;
+a synchronous Windows drive call may take time to return.
+
+If recovery fails in Separate tracks mode, the app attempts subsequent
+tracks and keeps verified complete MP3s in the local recovery folder,
+under Verified, with the selected names. No partial album is silently
+published to the chosen output directory. Click Open output after an
+error to inspect the recovery folder. A merged album stops on the first
+unrecoverable track rather than publishing a truncated recording.
+
+If a CD still fails, clean it from the center outward with a soft cloth,
+reinsert it, and try a known-good disc. If multiple discs fail, try a
+different optical drive or USB port/cable. For a single failing disc,
+a different drive may recover more audio. The simulator tests verify
+byte-for-byte recovery and permanent-failure detection, but a real
+Windows optical drive must be used to validate hardware behavior.
+
+### DVD title recovery and disc folders (v2.0.24)
+
+- A DVD with more than one successfully verified title is exported as a
+  folder named after the File name field, with Title 01.mp4, Title 02.mp4,
+  etc. (actual title numbers are retained). Single-title DVDs and single
+  video files use the entered name and export directly to the destination.
+- Multi-file data discs and discs containing multiple video files are
+  exported into one named folder. Data files keep their original names,
+  extensions and directory structure; supported video files are converted
+  to MP4, keeping their original stems inside the folder. Audio files on
+  data discs are copied as data, not combined as CD tracks. Actual audio
+  CDs retain the separate-tracks or merged-MP3 workflow.
+- Existing files/folders are never overwritten. If a same-named folder
+  already exists, a numbered folder is created. If a destination copy
+  fails or is cancelled, verified local copies remain available; partial
+  destination output from that operation is rolled back when possible.
+- DVD titles are checked using the MP4 video stream duration rather than
+  only the container duration, plus chapter markers for modest inconsistent
+  title metadata, and a decoded sample near the end. A substantial or
+  unsupported mismatch remains an error. FFprobe must be available.
+- If a normal DVD encode fails verification, the app retries with software
+  encoding and, where available, HandBrake's alternate DVD reader (after
+  rescanning and checking that it reports the same title). CPU decoding
+  is used even when a hardware encoder is available.
+- An unrecoverable DVD title no longer prevents attempting the other
+  titles. If any title fails, the disc is not marked complete or exported
+  into the final destination. Click Open output to inspect the recovery
+  folder: Verified contains completed items, Attempts contains failed
+  encodes and logs, and DVD recovery report.txt lists failed titles.
+  Review before delivery. Physically unreadable DVDs or incorrect title
+  metadata may still need manual intervention or a different optical drive.
+
+The regression suite uses synthetic MP4 files and simulated DVD reader
+failures. Actual HandBrake/Windows optical-drive behavior must be tested
+on a ripping station.

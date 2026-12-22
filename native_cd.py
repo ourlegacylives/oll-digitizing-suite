@@ -64,23 +64,49 @@ def tracks(root):
         raise OSError(f'CD track count mismatch: drive table reports {data[3]-data[2]+1}, Windows multimedia reports {count}. No incomplete export will be saved.')
     return toc
 
-def extract(root,track,target,check,progress):
+class DiscReadError(OSError):
+    """A block could not be recovered without inventing audio samples."""
+
+def read_audio_block(io, pos, maximum, check, retry=lambda *_:None, pause=time.sleep):
+    """Try a normal CD-DA transfer, then smaller blocks if the drive struggles."""
+    n=maximum
+    while True:
+        attempts=5 if n==1 else 2
+        for attempt in range(attempts):
+            check()
+            try:
+                raw=io(0x2403e,struct.pack('<qII',pos*2048,n,2),n*2352)
+                if len(raw)!=n*2352:raise OSError('Short audio read.')
+                return raw,n
+            except OSError as exc:
+                last=exc
+                if attempt+1<attempts:
+                    retry(pos,n,attempt+1)
+                    check();pause(.20 if n>1 else .40*(attempt+1));check()
+        if n==1:
+            raise DiscReadError(
+                f'Could not read audio sector {pos}. The disc or drive returned a read error after retries. '
+                f'Clean and reinsert the disc, or try a different drive. Original error: {last}'
+            ) from last
+        n=max(1,n//2)
+        retry(pos,n,0)
+
+def extract(root,track,target,check,progress,retry=lambda *_:None,expected_range=None):
     with drive(root) as io:
         toc=parse_toc(io(0x24000,b'',804))
         if track not in toc: raise OSError('Audio track not found. Reinsert the original disc.')
-        start,end=toc[track]; pos=start
+        start,end=toc[track]
+        if expected_range is not None and (start,end)!=tuple(expected_range):
+            raise OSError('The audio track boundaries have changed. Reinsert the original disc.')
+        pos=start
         with wave.open(str(target),'wb') as wav:
             wav.setparams((2,2,44100,0,'NONE','not compressed'))
             while pos<end:
-                check(); n=min(16,end-pos)
-                for attempt in range(3):
-                    try:
-                        # RAW_READ_INFO: byte offset in logical 2048-byte sectors, count, CDDA mode (2).
-                        raw=io(0x2403e,struct.pack('<qII',pos*2048,n,2),n*2352)
-                        if len(raw)!=n*2352: raise OSError('Short audio read.')
-                        break
-                    except OSError:
-                        if attempt==2: raise
-                        check(); time.sleep(.15)
-                # CD-DA raw samples returned by Windows are little-endian PCM.
-                wav.writeframesraw(raw); pos+=n; progress((pos-start)/(end-start))
+                check()
+                try:
+                    raw,n=read_audio_block(io,pos,min(16,end-pos),check,retry)
+                except DiscReadError as exc:
+                    raise DiscReadError(f'Track {track:02}: {exc}') from exc
+                # Never insert silence or skip sectors. A successful track is
+                # written and verified at its full expected length.
+                wav.writeframesraw(raw);pos+=n;progress((pos-start)/(end-start))
