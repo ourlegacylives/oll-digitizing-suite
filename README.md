@@ -42,7 +42,7 @@ Connect the capture card and tape player. On first use, have an administrator se
 
 ### Discs
 
-Insert a disc, select Digitize a Disc, enter a name and press Start Digitizing. Multi-track audio CDs default to separate MP3 tracks inside a folder named after the disc. You can edit individual track names before ripping, or choose one combined audio file. A single track exports directly as one named MP3. Existing folders/files are never overwritten; a repeated name receives a numbered suffix. Wait until the operation finishes before ejecting the disc. The source disc is accessed read-only. Open saved files to find the output.
+Insert a disc, select Digitize a Disc, enter a name and press Start Digitizing. Multi-track audio CDs default to separate MP3 tracks inside a folder named after the disc. You can edit individual track names before ripping, or choose one combined audio file. A single track or merged recording exports as one named MP3 inside its own disc folder. Every DVD, CD and data disc has its own folder, even if it contains one file. Existing folders/files are never overwritten; a repeated name receives a numbered suffix. Wait until the operation finishes before ejecting the disc. The source disc is accessed read-only. Open saved files to find the output.
 
 Default destination is `Videos/OLL Digitizing` on Windows and `Movies/OLL Digitizing` on Mac; tapes normally go in a `Tapes` subfolder.
 
@@ -152,8 +152,8 @@ Windows optical drive must be used to validate hardware behavior.
 - A DVD with more than one successfully verified title is exported as a
   folder named after the File name field, with Title 01.mp4, Title 02.mp4,
   etc. (actual title numbers are retained). Single-title DVDs and single
-  video files use the entered name and export directly to the destination.
-- Multi-file data discs and discs containing multiple video files are
+  video files use the entered name inside their own disc folder (as of v2.0.27).
+- Data discs and discs containing video files are
   exported into one named folder. Data files keep their original names,
   extensions and directory structure; supported video files are converted
   to MP4, keeping their original stems inside the folder. Audio files on
@@ -220,3 +220,43 @@ reconstructed. If no original segment contains decodable video, the
 tape needs to be captured again. Test on one capture station before
 deploying to all stations. Synthetic FFmpeg tests exercise header-only
 segments, cleanup failure, partial recovery, and multi-segment joining.
+
+### Automatic color reconnect (v2.0.26)
+
+Direct FFmpeg capture now monitors the actual picture for sustained loss of
+color, both during idle preview and while digitizing. After eight seconds
+of active, nearly monochrome picture, OLL closes the current FFmpeg
+recording segment cleanly, releases the capture device, and reopens the
+configured video and audio sources. Captured segments are retained and
+joined by Finish & Save. This is a software reconnect, not a USB power
+cycle or a guarantee that a faulty capture card will restore color.
+
+Uniform blue, black, white and low-detail fields are ignored. The detector
+allows one reconnect while the picture remains monochrome, waits for at
+least five seconds of genuine color and a 30-second retry cooldown before
+rearming, and caps color-triggered reconnects at three per recording
+(or idle preview session). These safeguards prevent endless reconnects
+on real black-and-white footage. Setup has a **Reconnect if picture loses
+color (FFmpeg only)** checkbox, enabled by default; turn it off for
+intentionally black-and-white tapes. OBS mode is unchanged.
+
+A color reconnect may produce a brief gap while the card reopens.
+The final save warns the operator to review the recording. No original
+capture segments are deleted. Existing capture-stall recovery and tape
+save recovery remain active. Tests simulate color loss, genuine monochrome,
+blank screens, repeated retries, and graceful capture interruption; test
+the feature on an actual capture station before rolling out to all PCs.
+
+
+### One folder for every disc (v2.0.27)
+
+Every DVD, audio CD and data disc now saves to a new folder named after
+the File name field, regardless of the number of exported files or
+whether an audio CD uses separate tracks or a merged MP3. Data-disc
+subdirectories and original file names are preserved, including a
+single data file. A single video or merged/single-track audio MP3 keeps
+the entered file name inside that folder. Multi-title/track discs retain
+individual title/track names. If the folder exists, OLL creates a unique
+numbered folder rather than mixing two discs; Open output opens the
+folder for the disc just saved. Prior DVD/CD recovery, tape save recovery,
+and color reconnect remain unchanged.

@@ -17,6 +17,76 @@ def blue(a):
     x=a[::4,::4].astype(np.int16); r,g,b=x[:,:,0],x[:,:,1],x[:,:,2]
     return ((b>90)&(b-r>45)&(b-g>30)).mean()>.995 and max(x.std(axis=(0,1)))<12
 
+# Color detection is deliberately conservative. White/black fields, blue
+# standby screens, borders and low-detail frames are not evidence of color loss.
+COLOR_LOSS_SECONDS=8.0
+COLOR_RETURN_SECONDS=5.0
+COLOR_RETRY_COOLDOWN=30.0
+COLOR_RETRY_LIMIT=3
+
+def picture_color(frame):
+    h,w=frame.shape[:2]
+    if h<20 or w<20:return 'unknown'
+    x=frame[h//10:h-h//10:3,w//10:w-w//10:3].astype(np.int16)
+    chroma=x.max(axis=2)-x.min(axis=2)
+    luma=x.mean(axis=2)
+    low,high=np.percentile(luma,[10,90])
+    # A full-field blank or nearly black/white picture isn't active footage.
+    if high-low<18 or high<25 or low>230:return 'unknown'
+    visible=(luma>18)&(luma<242)
+    if visible.mean()<.15:return 'unknown'
+    # Ignore flat fields framed by black bars and blue standby images.
+    visible_pixels=x[visible]
+    vlow,vhigh=np.percentile(luma[visible],[10,90])
+    if vhigh-vlow<12:return 'unknown'
+    r,g,b=visible_pixels.T
+    if ((b>90)&(b-r>45)&(b-g>30)).mean()>.97 and max(visible_pixels.std(axis=0))<15:return 'unknown'
+    colorful=float((chroma[visible]>=18).mean())
+    if colorful>=.08:return 'color'
+    if colorful<=.025:return 'mono'
+    return 'unknown'
+
+class ColorReconnectMonitor:
+    """One retry per sustained loss, rearmed by actual color, with a hard cap.
+
+    State is retained when FFmpeg releases/reopens the capture device so a
+    genuine monochrome tape doesn't repeatedly interrupt the recording.
+    """
+    def __init__(self,enabled=True,max_retries=COLOR_RETRY_LIMIT):
+        self.enabled=enabled;self.max_retries=max_retries
+        self.retries=0;self.armed=True;self.last_retry=None
+        self.new_stream()
+
+    def new_stream(self):
+        self.last_sample=None;self.mono_since=None;self.color_since=None
+
+    def observe(self,frame,now):
+        if not self.enabled or self.retries>=self.max_retries:return False
+        if self.last_sample is not None:
+            gap=now-self.last_sample
+            if 0<=gap<.2:return False
+            if gap>1.5 or gap<0:self.mono_since=None;self.color_since=None
+        self.last_sample=now
+        kind=picture_color(frame)
+        if kind=='color':
+            self.mono_since=None
+            if self.color_since is None:self.color_since=now
+            if (not self.armed and now-self.color_since>=COLOR_RETURN_SECONDS
+                and now-self.last_retry>=COLOR_RETRY_COOLDOWN):
+                self.armed=True
+            return False
+        self.color_since=None
+        if kind!='mono' or not self.armed:
+            self.mono_since=None;return False
+        if self.mono_since is None:self.mono_since=now
+        if now-self.mono_since<COLOR_LOSS_SECONDS:return False
+        self.armed=False;self.last_retry=now;self.retries+=1;self.mono_since=None
+        return True
+
+class ColorReconnect(RuntimeError):
+    """A recording segment was closed to reopen a suspected color-loss device."""
+
+
 def capture_input(source, buffer):
     if sys.platform=='darwin':
         return ['-f','avfoundation','-framerate','30','-i',source]
@@ -58,15 +128,15 @@ def parse_dshow(output):
 
 AUTO_STOP_SECONDS=900
 
-def capture(exe,source,raw,stop,events):
+def capture(exe,source,raw,stop,events,color_monitor=None):
     # FFmpeg writes a recoverable Matroska master while sending a small preview to stdout.
     cmd=[exe,'-hide_banner','-loglevel','warning','-y',*capture_input(source,'512M'),'-map','0:v:0','-map','0:a:0','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-crf','16','-pix_fmt','yuv420p','-af','aresample=async=1000:first_pts=0','-c:a','aac','-b:a','256k','-ar','48000',str(raw),'-map','0:v:0','-vf','fps=10,scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2','-an','-pix_fmt','rgb24','-c:v','rawvideo','-threads','1','-f','fifo','-fifo_format','rawvideo','-queue_size','3','-drop_pkts_on_overflow','1','pipe:1']
     with open(raw.with_suffix('.log'),'wb') as log:
         p=sp.Popen(cmd,stdin=sp.PIPE,stdout=sp.PIPE,stderr=log,creationflags=FLAGS)
         last_frame=[time.monotonic()]
-        stalled_flag=threading.Event()
+        stalled_flag=threading.Event();color_flag=threading.Event()
+        if color_monitor is not None:color_monitor.new_stream()
         def watch():
-            warned=False
             while p.poll() is None:
                 if stop.wait(.5):
                     try: p.stdin.write(b'q\n'); p.stdin.flush()
@@ -76,28 +146,39 @@ def capture(exe,source,raw,stop,events):
                         p.kill()
                     return
                 stalled=time.monotonic()-last_frame[0]>12
-                if stalled:
-                    stalled_flag.set()
-                    events.put(('reconnecting','Capture interrupted — saving segment and reconnecting…'))
+                if color_flag.is_set() or stalled:
+                    if not color_flag.is_set():
+                        stalled_flag.set()
+                        events.put(('reconnecting','Capture interrupted — saving segment and reconnecting…'))
                     try: p.stdin.write(b'q\n'); p.stdin.flush()
                     except OSError: pass
                     try: p.wait(timeout=8)
                     except sp.TimeoutExpired: p.kill()
                     return
-        threading.Thread(target=watch,daemon=True).start()
+        watcher=threading.Thread(target=watch,daemon=True);watcher.start()
         while True:
             data=p.stdout.read(480*270*3)
             if len(data)!=480*270*3: break
             now=time.monotonic()
             gap=now-last_frame[0]
             last_frame[0]=now
-            if events.qsize()>=4: continue
+            # Inspect the capture even when Tk's preview queue is full.
             frame=np.frombuffer(data,dtype=np.uint8).reshape(270,480,3)
+            if not stop.is_set() and not color_flag.is_set() and color_monitor is not None:
+                if color_monitor.observe(frame,now):
+                    color_flag.set()
+                    events.put(('reconnecting','Color loss detected — saving segment and reconnecting…'))
+            if color_flag.is_set() or events.qsize()>=4:continue
             active=(frame.max(axis=2)>35)
             cols=np.where(active.mean(axis=0)>.8)[0]; rows=np.where(active.mean(axis=1)>.5)[0]
             crop=frame[rows[0]:rows[-1]+1,cols[0]:cols[-1]+1] if len(cols)>100 and len(rows)>100 else frame
             events.put(('preview',(data,blue(crop),now,gap)))
-        code=p.wait()
+        code=p.wait();watcher.join(timeout=1)
+        for stream in (p.stdin,p.stdout):
+            try:stream.close()
+            except OSError:pass
+    if color_flag.is_set():
+        raise ColorReconnect('Sustained monochrome picture; reopened capture connection.')
     if stalled_flag.is_set() or code or not raw.exists() or not stop.is_set():
         detail=raw.with_suffix('.log').read_text(errors='replace')[-3500:]
         raise RuntimeError('Capture stopped unexpectedly. Check that OBS is closed and the selected picture and sound sources are correct.\n\nTechnical details:\n'+detail)
@@ -354,15 +435,20 @@ def finalize_recording(exe,segments,out,events,untrimmed=False):
         warnings.append('Temporary recovery files were retained; the video was saved.')
     return warnings
 
-def recover_recording(exe,source,raw,out,stop,events,pauses,started):
-    segments=[];interruptions=0;attempt=0
+def recover_recording(exe,source,raw,out,stop,events,pauses,started,reconnect_color=True):
+    segments=[];interruptions=0;color_reconnects=0;attempt=0
+    monitor=ColorReconnectMonitor(enabled=reconnect_color)
     while not stop.is_set():
         part=raw.with_name(f'{raw.stem}-{attempt:04d}.mkv');attempt+=1
         offset=time.monotonic()-started
-        try:capture(exe,source,part,stop,events)
+        try:capture(exe,source,part,stop,events,monitor)
         except Exception as exc:
-            interruptions+=1
-            events.put(('reconnecting','Reconnect capture card — unplug and plug it back in if needed. Retrying automatically…'))
+            if isinstance(exc,ColorReconnect):
+                color_reconnects+=1
+                if not stop.is_set():events.put(('reconnecting','Reopening capture card to restore color…'))
+            else:
+                interruptions+=1
+                if not stop.is_set():events.put(('reconnecting','Reconnect capture card — unplug and plug it back in if needed. Retrying automatically…'))
             with open(raw.with_suffix('.interruptions.txt'),'a',encoding='utf-8') as log:
                 log.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} — {exc}\n')
         if part.exists():
@@ -373,6 +459,7 @@ def recover_recording(exe,source,raw,out,stop,events,pauses,started):
     if not segments:raise RuntimeError('No recording was captured. Check the capture card.')
     warnings=finalize_recording(exe,[(part,[(max(0,a-offset),min(end,b)-offset) for a,b in pauses if b>offset and a<end]) for part,offset,end in segments],out,events)
     if interruptions:warnings.insert(0,f'{interruptions} capture interruption(s). Review for missing footage.')
+    if color_reconnects:warnings.insert(0,f'{color_reconnects} automatic color reconnect(s). Review the picture and possible brief recording gaps.')
     return warnings
 
 def recovery_segments(selected):
@@ -451,7 +538,7 @@ class App(Embedded):
         super().__init__(master); self.title('OLL Tape Digitizing'); self.geometry(f'{min(1000,self.winfo_screenwidth()-80)}x{min(650,self.winfo_screenheight()-110)}'); self.minsize(640,420); self.configure(bg=BG)
         try: self.cfg=json.loads(CFG.read_text())
         except Exception: self.cfg={}
-        self.events=queue.Queue(); self.busy=False; self.paused=None; self.pauses=[]; self.stop=threading.Event(); self.exe=ffmpeg(); self.photo=None; self.recording=False; self.preview_stop=None; self.preview_thread=None; self.preview_generation=0; self.preview_detail=""
+        self.events=queue.Queue(); self.busy=False; self.paused=None; self.pauses=[]; self.stop=threading.Event(); self.exe=ffmpeg(); self.photo=None; self.recording=False; self.preview_stop=None; self.preview_thread=None; self.preview_generation=0; self.preview_detail="";self.idle_color_monitor=None;self.idle_color_key=None
         s=ttk.Style(self); s.theme_use('clam'); s.configure('TButton',background=FIELD,foreground=WHITE,padding=(12,9),font=('Segoe UI',12)); s.configure('Gold.TButton',background=GOLD,foreground=BG,font=('Segoe UI',15,'bold'),padding=(12,10)); s.map('Gold.TButton',background=[('disabled','#766343'),('active','#ffd078')]); s.map('TButton',background=[('disabled','#293344'),('active','#40516b')],foreground=[('disabled','#9ba9bd'),('active',WHITE),('!disabled',WHITE)]); s.map('Gold.TButton',foreground=[('disabled','#d1c6b2'),('!disabled',BG)]); s.configure('TEntry',fieldbackground=FIELD,foreground=WHITE,insertcolor=WHITE,padding=9); s.configure('TCombobox',padding=8)
         h=tk.Frame(self,bg=NAVY,padx=18,pady=6); h.pack(fill='x'); self.logo=tk.PhotoImage(file=str(ROOT/'logo.png')).subsample(2); self.iconphoto(True,self.logo); tk.Label(h,image=self.logo,bg=NAVY).pack(side='left'); t=tk.Frame(h,bg=NAVY); t.pack(side='left',padx=15); self.label(t,'OUR LEGACY LIVES',11,GOLD,NAVY).pack(anchor='w'); self.label(t,'Tape Digitizing',26,WHITE,NAVY).pack(anchor='w')
         body=tk.Frame(self,bg=BG,padx=16,pady=8); body.pack(fill='both',expand=True)
@@ -476,6 +563,11 @@ class App(Embedded):
         self.preview.config(image='',text='Connecting to capture card…');self.status.set('Connecting…')
         stop=threading.Event();self.preview_stop=stop;generation=self.preview_generation
         source=source_name(self.cfg['video']);exe=self.exe
+        enabled=self.cfg.get('reconnect_color',True) is not False
+        key=(source,enabled)
+        if self.idle_color_monitor is None or key!=self.idle_color_key:
+            self.idle_color_monitor=ColorReconnectMonitor(enabled=enabled);self.idle_color_key=key
+        monitor=self.idle_color_monitor;monitor.new_stream()
         def run():
             proc=None
             try:
@@ -492,6 +584,10 @@ class App(Embedded):
                         data=proc.stdout.read(480*270*3)
                         if len(data)!=480*270*3:break
                         last_frame[0]=time.monotonic()
+                        if not stop.is_set() and monitor.observe(np.frombuffer(data,dtype=np.uint8).reshape(270,480,3),last_frame[0]):
+                            # Finish this preview process before scheduling a new
+                            # connection. The monitor latch survives the restart.
+                            self.events.put(('idle_color_reconnect',generation));stop.set();break
                         if self.events.qsize()<4:self.events.put(('idle_preview',(generation,data)))
                     if not stop.is_set():
                         log.seek(0);detail=log.read().decode(errors='replace')[-2500:];self.events.put(('preview_error',(generation,detail)))
@@ -502,6 +598,7 @@ class App(Embedded):
                 if proc is not None:
                     if proc.poll() is None:proc.kill()
                     proc.wait()
+                    if proc.stdout is not None:proc.stdout.close()
         self.preview_thread=threading.Thread(target=run,daemon=True);self.preview_thread.start()
     def open_folder(self):
         try:
@@ -520,12 +617,15 @@ class App(Embedded):
         if not self.exe: messagebox.showerror('Setup needed','Install FFmpeg using the installation script, then reopen the app.'); return
         if not self.stop_preview():
             messagebox.showinfo('Capture card','Please wait for the preview to disconnect, then try again.');return
-        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x560'); w.transient(self); w.grab_set()
+        w=tk.Toplevel(self); w.title('Capture card setup'); w.configure(bg=PANEL); w.geometry('650x620'); w.transient(self); w.grab_set()
         vs=tk.StringVar(value=self.cfg.get('video','')); aus=tk.StringVar(value=self.cfg.get('audio','')); boxes=[]
         for label,var in [('Picture source',vs),('Sound source',aus)]:
             self.label(w,label).pack(anchor='w',padx=16,pady=(12,2)); box=ttk.Combobox(w,textvariable=var,state='readonly');box.pack(fill='x',padx=16);boxes.append(box)
         engine=tk.StringVar(value=self.cfg.get('engine','ffmpeg')); self.label(w,'Recording engine').pack(anchor='w',padx=16); ttk.Combobox(w,textvariable=engine,values=['ffmpeg','obs'],state='readonly').pack(fill='x',padx=16)
         password=tk.StringVar(value=getattr(self,'obs_password','')); self.label(w,'OBS WebSocket password (session only)').pack(anchor='w',padx=16); ttk.Entry(w,textvariable=password,show='*').pack(fill='x',padx=16)
+        reconnect_color=tk.BooleanVar(value=self.cfg.get('reconnect_color',True) is not False)
+        ttk.Checkbutton(w,text='Reconnect if picture loses color (FFmpeg only)',variable=reconnect_color).pack(anchor='w',padx=16,pady=(12,4))
+        self.label(w,'Turn off for intentionally black-and-white tapes.',11,MUTED).pack(anchor='w',padx=16)
         status=tk.StringVar();self.label(w,'',11,MUTED,textvariable=status,wraplength=600).pack(padx=16,pady=10)
         def refresh():
             try:v,a=devices(self.exe)
@@ -537,7 +637,7 @@ class App(Embedded):
         def close():w.destroy();self.restart_preview()
         def save():
             if engine.get()!='obs' and (not vs.get() or not aus.get()):status.set('Select both picture and sound sources before saving.');return
-            self.obs_password=password.get();self.cfg.update(video=vs.get(),audio=aus.get(),engine=engine.get());self.savecfg();close()
+            self.obs_password=password.get();self.cfg.update(video=vs.get(),audio=aus.get(),engine=engine.get(),reconnect_color=reconnect_color.get());self.idle_color_monitor=None;self.savecfg();close()
         bar=tk.Frame(w,bg=PANEL);bar.pack(pady=8);ttk.Button(bar,text='Refresh devices',command=refresh).pack(side='left',padx=6);ttk.Button(bar,text='Save setup',command=save).pack(side='left',padx=6)
         def details():
             messagebox.showinfo('Capture diagnostics',self.preview_detail or 'No preview error has been recorded yet.',parent=w)
@@ -568,7 +668,7 @@ class App(Embedded):
         def work():
             try:
                 if obs:warnings=obs_record(self.exe,self.obs_password,out,self.stop,self.events)
-                else:warnings=recover_recording(self.exe,source,raw,out,self.stop,self.events,self.pauses,self.started)
+                else:warnings=recover_recording(self.exe,source,raw,out,self.stop,self.events,self.pauses,self.started,self.cfg.get('reconnect_color',True) is not False)
                 self.save_result(out,warnings)
             except Exception as e:self.events.put(('error',str(e)+'\nRecovery location: '+str(raw.parent)))
         threading.Thread(target=work,daemon=True).start()
@@ -622,6 +722,11 @@ class App(Embedded):
                     generation,detail=v
                     if generation==self.preview_generation and not self.busy:
                         self.preview_detail=detail or 'No video frames received within 30 seconds. FFmpeg returned no error text.';self.status.set('Picture unavailable — Setup → View capture error');self.preview.config(image='',text='Waiting for picture — retrying…');self.after(3000,lambda g=generation: self.restart_preview() if g==self.preview_generation and not self.busy else None)
+                if k=='idle_color_reconnect':
+                    if v==self.preview_generation and not self.busy:
+                        self.status.set('Color loss detected — reconnecting capture card…')
+                        self.preview.config(image='',text='Restoring picture color…')
+                        self.after(2000,lambda g=v:self.restart_preview() if g==self.preview_generation and not self.busy else None)
                 if k=='idle_preview':
                     generation,data=v
                     if generation!=self.preview_generation or self.busy:continue
@@ -647,7 +752,7 @@ class App(Embedded):
                 elif k in ('done','review','error'):
                     self.busy=False;self.recording=False;self.start.config(state='normal');self.settings.config(state='normal');self.recover_button.config(state='normal');self.pause.config(state='disabled',text='Pause');self.finish.config(state='disabled');self.status.set('Saved successfully' if k=='done' else 'Saved — please review' if k=='review' else 'Recording needs attention');(messagebox.showinfo if k=='done' else messagebox.showwarning if k=='review' else messagebox.showerror)('Tape Digitizing',v)
                     if k in ('done','review'):self.name.set('')
-                    self.restart_preview()
+                    self.idle_color_monitor=None;self.restart_preview()
         except queue.Empty:pass
         if self.busy and self.recording:self.clock.set('Elapsed: '+time.strftime('%H:%M:%S',time.gmtime(time.monotonic()-self.started)))
         self.after(33,self.poll)

@@ -53,12 +53,13 @@ def reserve_album_folder(dest,name):
 def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
     # Give every verified file its requested name locally before attempting NAS
     # writes. Keep the verified local set until all copies have succeeded.
+    if not outputs:raise RuntimeError('No complete audio files to export.')
     ready=stage/'Verified';ready.mkdir(exist_ok=True)
     files=[]
     for source,stem in outputs:
         check();files.append(source if source.parent==ready else publish_file(source,ready,stem,'.mp3',check=check))
-    grouped=mode=='separate' and len(files)>1
-    folder=reserve_album_folder(dest,name) if grouped else dest
+    # One disc always owns a dedicated folder, including a single or merged track.
+    folder=reserve_album_folder(dest,name)
     written=[]
     try:
         for source in files:
@@ -71,9 +72,8 @@ def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
         for target in written:
             try:target.unlink()
             except OSError:pass
-        if grouped:
-            try:folder.rmdir()
-            except OSError:pass
+        try:folder.rmdir()
+        except OSError:pass
         raise
     for source in files:
         try:source.unlink()
@@ -90,8 +90,7 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
     destination copy succeeds.
     """
     if not outputs:raise RuntimeError('No complete files to export.')
-    grouped=len(outputs)>1
-    folder=reserve_album_folder(dest,name) if grouped else dest
+    folder=reserve_album_folder(dest,name)
     written=[];created_dirs=[]
     try:
         for source,relative,is_video in outputs:
@@ -100,14 +99,14 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
             if relative.is_absolute() or not relative.name or '..' in relative.parts:
                 raise ValueError('Unsafe disc file path.')
             parent=folder
-            if grouped:
-                for part in relative.parts[:-1]:
-                    parent=parent/safe_export_name(part)
-                    if not parent.exists():
-                        parent.mkdir();created_dirs.append(parent)
-                stem=relative.stem
-            else:
-                stem=name if is_video else relative.stem
+            # Keep source subdirectories, even for one data-disc file.
+            for part in relative.parts[:-1]:
+                parent=parent/safe_export_name(part)
+                if not parent.exists():
+                    parent.mkdir();created_dirs.append(parent)
+            # A lone video retains the user's entered filename; multiple
+            # titles/videos keep their individual names in the disc folder.
+            stem=name if len(outputs)==1 and is_video else relative.stem
             written.append(publish_file(source,parent,stem,relative.suffix,remove_source=False,check=check))
         check()
     except BaseException:
@@ -117,9 +116,8 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
         for directory in reversed(created_dirs):
             try:directory.rmdir()
             except OSError:pass
-        if grouped:
-            try:folder.rmdir()
-            except OSError:pass
+        try:folder.rmdir()
+        except OSError:pass
         raise
     for source,_,_ in outputs:
         try:source.unlink()

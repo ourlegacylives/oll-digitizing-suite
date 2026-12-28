@@ -27,13 +27,14 @@ class DiscOutputTests(unittest.TestCase):
             self.assertEqual(folder,dest/'Family CD')
             self.assertEqual(sorted(p.name for p in folder.iterdir()),['Grandma interview.mp3','Track 02.mp3'])
             self.assertEqual(list(dest.iterdir()),[folder])
-    def test_single_and_merged_file_direct(self):
+    def test_single_and_merged_file_have_disc_folder(self):
         for mode in ('merge','separate'):
             with tempfile.TemporaryDirectory() as td:
                 files,stage,dest=self.create(Path(td),['Family'])
                 folder=disc.publish_audio_outputs(files,stage,dest,'Family',mode)
-                self.assertEqual(folder,dest)
-                self.assertTrue((dest/'Family.mp3').is_file())
+                self.assertEqual(folder,dest/'Family')
+                self.assertTrue((folder/'Family.mp3').is_file())
+                self.assertEqual(list(dest.iterdir()),[folder])
     def test_same_name_never_overwrites_existing_album(self):
         with tempfile.TemporaryDirectory() as td:
             files,stage,dest=self.create(Path(td),['Track 01','Track 02'])
