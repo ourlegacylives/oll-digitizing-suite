@@ -441,6 +441,7 @@ class Suite(tk.Tk):
         if a:
             if getattr(a,'busy',False) is True or (getattr(a,'worker',None) and a.worker.is_alive()):messagebox.showinfo('Please wait','Finish or stop the current job before returning home.');return False
             if self.kind=='tape' and not a.stop_preview():messagebox.showinfo('Please wait','The capture card is disconnecting. Try again shortly.');return False
+            if self.kind=='disc' and a.has_background_jobs():messagebox.showinfo('DVD queue running','Wait for DVD conversions to finish, or cancel jobs in View queue before returning Home.');return False
             if self.kind=='disc' and (a.preview_proc is not None or a.auto_pending or a.live_worker):messagebox.showinfo('Please wait','The disc is being read. Try again shortly.');return False
             if self.kind=='tape':
                 p=Path(a.folder.get());self.folder=Path.home()/('Movies' if sys.platform=='darwin' else 'Videos')/'OLL Digitizing'
@@ -564,6 +565,7 @@ class Suite(tk.Tk):
             elif self.kind=='disc':p=self.current.last_output or Path(self.current.dest.get())
             elif self.kind=='process':p=Path(self.current.folder.get())/'Processed'
         try:
+            if p.is_file():p=p.parent
             p.mkdir(parents=True,exist_ok=True)
             if os.name=='nt':os.startfile(str(p))
             else:subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',str(p)])

@@ -42,7 +42,7 @@ Connect the capture card and tape player. On first use, have an administrator se
 
 ### Discs
 
-Insert a disc, select Digitize a Disc, enter a name and press Start Digitizing. Multi-track audio CDs default to separate MP3 tracks inside a folder named after the disc. You can edit individual track names before ripping, or choose one combined audio file. A single track or merged recording exports as one named MP3 directly into the chosen destination. DVDs and data discs with multiple exportable files save in a named folder; single-file exports need no extra folder. Data discs automatically skip likely software and website clutter, with an Include all data-disc files option in Setup. Existing folders/files are never overwritten; a repeated name receives a numbered suffix. Wait until the operation finishes before ejecting the disc. The source disc is accessed read-only. Open saved files to find the output.
+Insert a disc, select Digitize a Disc, enter a name and press Start Digitizing. Multi-track audio CDs default to separate MP3 tracks inside a folder named after the disc. You can edit individual track names before ripping, or choose one combined audio file. A single track or merged recording exports as one named MP3 directly into the chosen destination. DVDs and data discs with multiple exportable files save in a named folder; single-file exports need no extra folder. Data discs automatically skip likely software and website clutter, with an Include all data-disc files option in Setup. Existing folders/files are never overwritten; a repeated name receives a numbered suffix. For DVDs, wait for the “DVD copied • remove it and insert the next” message before ejecting. The MP4 conversion continues in the background. For audio CDs and other data discs, wait for the entire operation to finish. The source disc is accessed read-only. Open saved files to find the output.
 
 Default destination is `Videos/OLL Digitizing` on Windows and `Movies/OLL Digitizing` on Mac; tapes normally go in a `Tapes` subfolder.
 
@@ -167,10 +167,11 @@ Windows optical drive must be used to validate hardware behavior.
   only the container duration, plus chapter markers for modest inconsistent
   title metadata, and a decoded sample near the end. A substantial or
   unsupported mismatch remains an error. FFprobe must be available.
-- DVD encoding uses reliable software H.264. If verification fails, the
+- DVD encoding uses the verified fastest available H.264 encoder
+  (v2.0.30), with a software fallback. If software verification fails, the
   app tries HandBrake's alternate DVD reader at most once per title, after
   checking that it reports the same title. All scanning and retries run
-  on the temporary local DVD copy (v2.0.29).
+  on the temporary local DVD copy.
 - An unrecoverable DVD title no longer prevents attempting the other
   titles. If any title fails, the disc is not marked complete or exported
   into the final destination. Click Open output to inspect the recovery
@@ -285,10 +286,10 @@ the feature on an actual capture station before rolling out to all PCs.
   Automatic pre-rip previews are disabled for DVDs; Setup still supports
   a manually requested preview. A preview during encoding samples the
   local DVD copy.
-- DVD encodes use software H.264 (x264) instead of cycling through the
-  available GPU encoders. At most one alternate-reader retry per title
-  is attempted, and an unsuccessful alternate-reader scan is not
-  repeated for every title. Overall progress includes the copy phase and
+- DVD encodes previously used software H.264 (x264); v2.0.30 adds
+  a benchmarked hardware option with software fallback. At most one
+  alternate-reader retry per title is attempted, and an unsuccessful
+  alternate-reader scan is not repeated for every title. Overall progress includes the copy phase and
   never resets backward on a local encode retry.
 - A DVD job needs temporary free space sufficient for the DVD files
   plus the MP4 exports. The app checks the space needed for the copy
@@ -301,3 +302,49 @@ the feature on an actual capture station before rolling out to all PCs.
   in the recovery folder after a failed or cancelled job. Following a
   completely successful export the temporary copy is removed. Single
   exports still save directly, multiple outputs save in a disc folder.
+
+
+### Background DVD queue and automatic acceleration (v2.0.30)
+
+1. Insert a DVD, enter its name or select its client, and click Start
+   Digitizing as usual. The app makes one temporary local copy.
+2. When the message says **DVD copied — remove it and insert the next**,
+   eject the original DVD. Its local copy is now queued to convert.
+   Enter the next disc name and click Start Digitizing again.
+3. The queue bar shows the current conversion, its progress, and the
+   number of waiting jobs. Click **View queue** for each disc's status,
+   output folder, or recovery information. Completed and failed
+   conversions are recorded without interrupting the next disc with
+   popups. Use Cancel job in the queue to stop a selected conversion;
+   the disc copy remains available for recovery.
+
+The queue runs a single encoder in the background while the foreground
+drive reads another disc. Up to three DVD conversions may be outstanding
+(including the active conversion). The app checks for enough temporary
+storage to hold the new raw DVD copy, an approximate MP4 output reserve,
+and reserves for existing queued conversions. On low storage or a full
+queue, allow existing jobs to finish first. Each job keeps its original
+name and destination, even if the next disc is for another client.
+
+On the first DVD conversion of a session, the app checks HandBrake's
+available H.264 encoders. It benchmarks supported Intel Quick Sync,
+NVIDIA NVENC, AMD VCE, or Apple VideoToolbox encoders against CPU x264
+using a short synthetic video, validates sample encodes, and chooses
+hardware only if faster. If none is faster or supported, x264 remains
+the default. If the selected hardware fails on a real title, x264 is
+used for that title and subsequent jobs in the session. One alternate
+reader attempt remains available after a software failure. All these
+operations use local files, never a second physical DVD read. No
+verification checks have been removed. Image quality is kept at a high
+setting, but hardware and software outputs are not bit-identical.
+
+The app prevents returning Home, closing normally, or starting an
+automatic update while the queue has outstanding jobs. Failed or
+cancelled jobs preserve their temporary DVD copy and a Queue job.json
+record with the intended destination, name and state. Successful jobs
+remove their temporary copies. A forcibly interrupted session does not
+automatically resume; retained copies and job records can be recovered
+manually. Hardware availability and speed depend on the station. The
+automated tests simulate copying while encoding, encoder selection,
+software fallback, per-disc destinations, cancellations and failures;
+test one actual DVD station before wider deployment.

@@ -5,6 +5,7 @@ import math
 import plistlib
 import os, sys, shutil, subprocess, threading, queue, tempfile, traceback, ctypes, re, json, time
 from pathlib import Path
+from dataclasses import dataclass, field
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 BG='#101521'; PANEL='#1b2434'; FIELD='#2b384d'; NAVY='#1c2754'; GOLD='#f9b43b'; WHITE='#f5f7fc'; MUTED='#aebbd0'
@@ -133,7 +134,7 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
         except OSError:pass
     return folder if grouped else written[0]
 
-def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None):
+def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None,reserve_bytes=0,reserve_output=False):
     """Copy DVD-Video files once, sequentially, before any decoder opens them.
     Never use a partly copied file as a DVD source; retain it for recovery.
     """
@@ -149,8 +150,9 @@ def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None):
     total=sum(size for _,size in entries)
     if total<=0:raise RuntimeError('The DVD video files are empty.')
     free=shutil.disk_usage(stage).free
-    if free<total+512*1024**2:
-        raise RuntimeError(f'Not enough temporary disk space to copy this DVD. Free at least {(total+512*1024**2)/1024**3:.1f} GB on the computer and try again.')
+    needed=total+512*1024**2+reserve_bytes+(total if reserve_output else 0)
+    if free<needed:
+        raise RuntimeError(f'Not enough temporary disk space for this DVD and pending conversions. At least {needed/1024**3:.1f} GB free is needed. Let existing jobs finish or free space, then try again.')
     local=stage/'DVD source'/'VIDEO_TS'
     local.mkdir(parents=True)
     copied=0;last_report=0
@@ -383,7 +385,7 @@ class App(Embedded):
     def __init__(self, master):
         super().__init__(master); self.title('OLL Disc Digitizing • 1.14'); self.geometry(f'{min(1180,self.winfo_screenwidth()-60)}x{min(760,self.winfo_screenheight()-100)}'); self.minsize(720,480); self.configure(bg=BG)
         self.events=queue.Queue(); self.stop=threading.Event(); self.busy=False; self.items=[]; self.all_items=[]; self.skipped_items=[]; self.scanned=None; self.proc=None; self.started=None; self.last_update=None; self.eta=None; self.fps=None; self.percent=0
-        self.file_encoder=None; self.preferred_encoder=None; self.hb_capabilities={}; self.preview_token=0; self.preview_proc=None; self.preview_image=None; self.live_target=None; self.live_worker=False; self.live_read_lock=threading.Lock(); self.live_last=0; self.live_generation=0; self.live_failures=0; self.source=tk.StringVar(); self.dest=tk.StringVar(value=str(Path.home()/'Videos')); self.name=tk.StringVar(value=''); self.audio=tk.StringVar(value='MP3'); self.other=tk.BooleanVar(value=False)
+        self.file_encoder=None; self.preferred_encoder=None; self.hb_capabilities={}; self.preview_token=0; self.preview_proc=None; self.preview_image=None; self.live_target=None; self.live_worker=False; self.live_read_lock=threading.Lock(); self.dvd_queue=DvdQueue(self.events,self.live_read_lock); self.queue_rows={};self.queue_preview_source=None;self.queue_preview_id=None; self.live_last=0; self.live_generation=0; self.live_failures=0; self.source=tk.StringVar(); self.dest=tk.StringVar(value=str(Path.home()/'Videos')); self.name=tk.StringVar(value=''); self.audio=tk.StringVar(value='MP3'); self.other=tk.BooleanVar(value=False)
         self.report_callback_exception=self.callback_error
         s=ttk.Style(self); s.theme_use('clam')
         s.configure('TButton',background=FIELD,foreground=WHITE,padding=12,font=('Segoe UI',13)); s.map('TButton',background=[('active','#414d63')]); s.configure('Gold.TButton',background=GOLD,foreground=BG,font=('Segoe UI',15,'bold'),padding=14); s.map('Gold.TButton',background=[('disabled','#766343'),('active','#ffd078')]); s.configure('TCombobox',padding=8); s.configure('Treeview',background=PANEL,fieldbackground=PANEL,foreground=WHITE,rowheight=30); s.configure('Treeview.Heading',background=FIELD,foreground=WHITE); s.map('Treeview',background=[('selected',NAVY)]); s.configure('Horizontal.TProgressbar',background=GOLD,troughcolor=FIELD,borderwidth=0)
@@ -397,6 +399,11 @@ class App(Embedded):
         footer=tk.Frame(body,bg=BG); footer.pack(side='bottom',fill='x')
         self.status=self.label(footer,'Ready',16,GOLD,BG); self.status.pack(anchor='w'); self.progress=ttk.Progressbar(footer,maximum=100); self.progress.pack(fill='x',pady=(5,3)); self.metrics=self.label(footer,'',11,MUTED,BG); self.metrics.pack(anchor='w'); self.notice=self.label(footer,'Source disc protected • Read-only',10,'#65cf91',BG); self.notice.pack(anchor='w')
         row=tk.Frame(footer,bg=BG); row.pack(fill='x',pady=(8,0)); self.start=ttk.Button(row,text='Start Ripping',style='Gold.TButton',command=self.start_rip,state='disabled'); self.start.pack(side='left',fill='x',expand=True); self.cancel=ttk.Button(row,text='Cancel',command=self.cancel_job,state='disabled'); self.cancel.pack(side='left',padx=8); ttk.Button(row,text='Open output',command=self.open_output).pack(side='left'); self.settings=ttk.Button(row,text='Setup',command=self.show_setup); self.settings.pack(side='right',padx=(8,0))
+        queuebar=tk.Frame(body,bg=PANEL,padx=12,pady=5);queuebar.pack(fill='x',pady=(6,0))
+        self.queue_indicator=self.label(queuebar,'DVD queue • No jobs',11,MUTED)
+        self.queue_indicator.pack(side='left',fill='x',expand=True)
+        ttk.Button(queuebar,text='View queue',command=self.show_dvd_queue).pack(side='right')
+        self.queue_window=None
         self.preview_caption=self.label(body,'Disc preview',10,MUTED,BG); self.preview_caption.pack(anchor='w',pady=(6,0)); self.preview=tk.Label(body,bg='black',fg=WHITE,text='Preview will appear here',font=('Segoe UI',15)); self.preview.pack(fill='both',expand=True,pady=12); self.preview.bind('<Double-Button-1>',lambda e:self.preview_selected())
         self.setup_window=tk.Toplevel(self); self.setup_window.withdraw(); self.setup_window.title('Disc setup'); self.setup_window.geometry('650x500'); self.setup_window.configure(bg=PANEL); self.setup_window.transient(self.root); self.setup_window.protocol('WM_DELETE_WINDOW',self.setup_window.withdraw)
         panel=tk.Frame(self.setup_window,bg=PANEL,padx=16,pady=12); panel.pack(fill='both',expand=True); self.label(panel,'Disc drive',13).pack(anchor='w'); self.combo=ttk.Combobox(panel,textvariable=self.source,state='readonly'); self.combo.pack(fill='x'); self.scanbtn=ttk.Button(panel,text='Retry reading disc',command=self.start_scan); self.scanbtn.pack(anchor='w',pady=8)
@@ -576,7 +583,12 @@ class App(Embedded):
             if options is None:return
             mode,names=options
         dest.mkdir(parents=True,exist_ok=True); self.progress.configure(mode='determinate',value=0)
-        if any(k=='DVD title set' for k,p in items):items=[next((k,p) for k,p in items if k=='DVD title set')]
+        if any(k=='DVD title set' for k,p in items):
+            if self.dvd_queue.pending_count()>=self.dvd_queue.limit:
+                self.status.configure(text='DVD queue full • wait for a conversion to finish')
+                self.show_dvd_queue();return
+            self.read_dvd_for_queue(root,dest,name,hb)
+            return
         def work():
             stage=Path(tempfile.mkdtemp(prefix='OLL-disc-')); failures=[]; total=len(items)
             try:
@@ -647,9 +659,6 @@ class App(Embedded):
                 for i,(kind,p) in enumerate(items):
                     self.check();self.events.put(('progress',(100*i/total,f'{i+1} of {total} • {p.name}')))
                     try:
-                        if kind=='DVD title set':
-                            outputs.extend(self.dvd(hb,root,stage,automatic))
-                            continue
                         rel=p.relative_to(root)
                         is_video=kind=='Video'
                         if is_video:
@@ -686,6 +695,24 @@ class App(Embedded):
                 else:message=str(e)
                 raise RuntimeError(f'{message}\n\nRecovery folder (complete files are in Verified if available):\n{stage}\n\nClick Open output to inspect it. Do not deliver incomplete files.') from e
         self.last_output=None;self.launch(work)
+    def read_dvd_for_queue(self,root,dest,name,hb):
+        entered=self.name.get()
+        def work():
+            stage=Path(tempfile.mkdtemp(prefix='OLL-disc-'))
+            try:
+                source=stage_dvd_source(root,stage,self.check,
+                    lambda fraction:self.events.put(('progress',(100*fraction,'Reading DVD • do not eject yet'))),
+                    reserve_bytes=self.dvd_queue.reserved_bytes(),reserve_output=True)
+                self.check()
+                job=DvdJob(stage,source,dest,name,hb,sum(p.stat().st_size for p in source.iterdir() if p.is_file()))
+                self.dvd_queue.submit(job)
+                self.events.put(('dvd_copied',entered))
+            except Cancelled:self.events.put(('partial',stage));raise
+            except Exception as e:
+                self.events.put(('partial',stage))
+                raise RuntimeError(f'{e}\n\nRecovery folder:\n{stage}') from e
+        self.launch(work)
+
     def fast_video(self,ff,source,out,index,total):
         # Benchmark actual encoder initialization on synthetic frames, never on the disc.
         configs={
@@ -750,6 +777,9 @@ class App(Embedded):
     def dvd(self,hb,root,stage,automatic):
         self.events.put(('phase','Copying DVD to this computer…'))
         source=stage_dvd_source(root,stage,self.check,lambda fraction:self.events.put(('progress',(20*fraction,'Reading DVD once • saving temporary copy'))))
+        return App.encode_dvd(self,hb,source,stage,automatic)
+
+    def encode_dvd(self,hb,source,stage,automatic=True):
         self.events.put(('progress',(20,'DVD copied • scanning local copy…')))
         work=stage/'Attempts';ready=stage/'Verified'
         work.mkdir(exist_ok=True);ready.mkdir(exist_ok=True)
@@ -761,6 +791,7 @@ class App(Embedded):
             reader=['--no-dvdnav']
             titles=self.scan_dvd_titles(hb,source,reader,work/'dvd-scan-alternate.log')
         outputs=[];failures=[]
+        chosen=self.select_dvd_encoder(hb,stage) if automatic else 'x264'
         for i,t in enumerate(titles):
             self.check();idx=t['Index'];duration=hb_duration(t.get('Duration')) or sum(title_chapters(t))
             self.events.put(('live_source',(source,idx,duration)));label=f'Encoding DVD title {i+1} of {len(titles)} • local copy'
@@ -774,11 +805,11 @@ class App(Embedded):
                     result=hb_progress(line)
                     if result:
                         pct,fps,eta=result;high_water=max(high_water,pct);self.events.put(('live',(20+75*(i+high_water/100)/len(titles),attempt_label,pct,fps,eta)))
-            # DVD video is standard-definition. Reliable software encoding avoids
-            # repeatedly starting a title with incompatible hardware encoders.
-            # At most one alternate-reader retry, exclusively on the local copy.
-            attempts=[(reader,'x264',False)]
-            # Alternate DVD navigation is attempted only when the first encode fails.
+            # A hardware encoder is used only after a synthetic benchmark.
+            # A failed hardware encode falls back to CPU and is disabled for
+            # subsequent titles/jobs. One alternate-reader retry stays available.
+            attempts=[(reader,chosen,False)]
+            if chosen!='x264':attempts.append((reader,'x264',False))
             if not reader:attempts.append((['--no-dvdnav'],'x264',True))
             errors=[];success=False
             for n,(read_flags,encoder,needs_scan) in enumerate(attempts,1):
@@ -798,10 +829,13 @@ class App(Embedded):
                             raise RuntimeError('Alternate reader did not confirm the same title and duration.')
                     except Cancelled:raise
                     except Exception as e:errors.append(str(e));continue
+                elif n>1:
+                    attempt_label=f'Retrying title {idx} with software • local copy'
+                    self.events.put(('progress',(20+75*(i+high_water/100)/len(titles),attempt_label)))
                 pending='';self.events.put(('engine',encoder))
                 out=work/f'Title {idx:02} attempt {n}.mp4'
                 base=[hb,'-i',str(source),'-t',str(idx),'-o',str(out),'-f','av_mp4','--all-audio','-E','av_aac','-B','192','--crop','0:0:0:0','--markers',*read_flags]
-                options=['-e','x264','-q','18','--comb-detect','--decomb','--encoder-preset','veryfast' if automatic else 'fast']
+                options=dvd_encoder_options(encoder,automatic)
                 log=work/f'Title {idx:02} attempt {n}.log'
                 try:
                     self.command(base+options,report,log_path=log)
@@ -813,8 +847,10 @@ class App(Embedded):
                 except Cancelled:raise
                 except Exception as e:
                     errors.append(f'{encoder}: {e}')
+                    if encoder!='x264':
+                        self.disable_dvd_encoder(hb);chosen='x264'
                     if out.exists():out.rename(out.with_suffix('.review.mp4'))
-                    self.events.put(('progress',(20+75*(i+high_water/100)/len(titles),f'Title {idx} needs review' if n==len(attempts) else f'Title {idx} needs one local retry')))
+                    self.events.put(('progress',(20+75*(i+high_water/100)/len(titles),f'Title {idx} needs review' if n==len(attempts) else f'Title {idx} needs a local retry')))
             if not success:
                 failures.append(f'Title {idx:02}: {errors[-1] if errors else "Unable to verify"}'+(f' (original: {errors[0]})' if len(errors)>1 else ''))
             self.events.put(('progress',(20+75*(i+1)/len(titles),label+(' • finished' if success else ' • needs review'))))
@@ -849,14 +885,18 @@ class App(Embedded):
                 raise RuntimeError('No decodable video frame near the expected end of the DVD title.')
     def hardware(self,hb):
         if hb in self.hb_capabilities:
-            return [e for e in ('qsv_h264','nvenc_h264','vce_h264') if re.search(r'\b'+e+r'\b',self.hb_capabilities[hb])]
+            return [e for e in ('qsv_h264','nvenc_h264','vce_h264','vt_h264') if re.search(r'\b'+e+r'\b',self.hb_capabilities[hb])]
 
         try:
             r=subprocess.run([hb,'--help'],capture_output=True,text=True,errors='replace',timeout=15,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             listing=r.stdout+r.stderr
             self.hb_capabilities[hb]=listing
-            return [e for e in ('qsv_h264','nvenc_h264','vce_h264') if re.search(r'\b'+e+r'\b',listing)]
+            return [e for e in ('qsv_h264','nvenc_h264','vce_h264','vt_h264') if re.search(r'\b'+e+r'\b',listing)]
         except Exception:return []
+    def select_dvd_encoder(self,hb,stage):
+        return 'x264' # standalone legacy path; queued jobs use the benchmark
+    def disable_dvd_encoder(self,hb):
+        pass
     def preview_selected(self, automatic=False):
         if self.busy or self.preview_proc is not None:return
         selected=self.tree.selection()
@@ -879,8 +919,11 @@ class App(Embedded):
             except Exception as e:self.events.put(('preview',(token,None,str(e),automatic)))
             finally:self.preview_proc=None
         threading.Thread(target=work,daemon=True).start()
-    def request_live_frame(self,pct):
-        if not self.busy or self.stop.is_set() or not self.live_target or self.live_worker or self.live_failures>=2:return
+    def request_live_frame(self,pct,background=False):
+        if background:
+            if self.busy or self.preview_proc is not None or not self.dvd_queue.pending_count():return
+        elif not self.busy or self.stop.is_set():return
+        if not self.live_target or self.live_worker or self.live_failures>=2:return
         now=time.monotonic()
         if now-self.live_last<8:return
         source,title,duration=self.live_target
@@ -919,7 +962,14 @@ class App(Embedded):
         try:
             while True:
                 k,v=self.events.get_nowait()
-                if k=='detected':
+                if k=='dvd_queue':self.handle_dvd_event(*v)
+                elif k=='dvd_copied':
+                    self.percent=100;self.progress.configure(value=100);self.set_busy(False)
+                    self.status.configure(text='DVD copied • remove it and insert the next')
+                    self.summary.configure(text='Safe to eject • conversion continues in the background')
+                    if self.name.get()==v:self.name.set('')
+                    self.name_entry.focus_set()
+                elif k=='detected':
                     self.auto_pending=False; source,key=v
                     if not self.busy and source==self.source.get() and key!=self.auto_key:
                         self.auto_key=key
@@ -953,11 +1003,11 @@ class App(Embedded):
                     self.preview_caption.configure(text='DVD preview • local copy' if v[1] is not None else 'Waiting for live preview…')
                 elif k=='live_frame':
                     generation,data=v; self.live_worker=False
-                    if self.busy and generation==self.live_generation:
+                    if (self.busy or self.dvd_queue.pending_count()) and generation==self.live_generation:
                         if data:
                             try:
                                 self.preview_image=tk.PhotoImage(data=data,format='png'); self.preview.configure(image=self.preview_image,text='',height=0)
-                                self.preview_caption.configure(text='Live preview • sampled from source')
+                                self.preview_caption.configure(text=('Converting '+self.queue_rows[self.queue_preview_id]['name'][:32]+' • local DVD preview') if not self.busy and self.queue_preview_id in self.queue_rows else 'Live preview • sampled from source')
                             except tk.TclError:pass
                         else:
                             self.live_failures+=1
@@ -989,13 +1039,283 @@ class App(Embedded):
             elif self.started is not None:
                 self.metrics.configure(text=f'{self.percent:.1f}% overall | Elapsed {clock(time.monotonic()-self.started)}'); self.started=None; self.notice.configure(text='Source disc protected • Read-only')
             self.after(100,self.poll)
-    def open_output(self):
-        p=self.last_output or Path(self.dest.get());
+    def has_background_jobs(self):
+        return self.dvd_queue.pending_count()>0 or any(r['state'] in ('Waiting','Converting','Cancelling') for r in self.queue_rows.values())
+
+    def show_dvd_queue(self):
+        if self.queue_window is not None and self.queue_window.winfo_exists():
+            self.queue_window.deiconify();self.queue_window.lift();return
+        w=tk.Toplevel(self);self.queue_window=w;w.title('DVD processing queue');w.geometry('720x400');w.minsize(580,320);w.transient(self.root);w.configure(bg=PANEL);w.protocol('WM_DELETE_WINDOW',w.withdraw)
+        self.label(w,'DVD processing queue',18,WHITE,PANEL,True).pack(anchor='w',padx=16,pady=(14,2))
+        self.label(w,'Keep digitizing discs while these convert.',11,MUTED).pack(anchor='w',padx=16,pady=(0,10))
+        area=tk.Frame(w,bg=PANEL);area.pack(fill='both',expand=True,padx=16)
+        self.queue_tree=ttk.Treeview(area,columns=('disc','state','progress'),show='headings',selectmode='browse')
+        for key,label,width in [('disc','Disc name',310),('state','Status',190),('progress','Progress',90)]:
+            self.queue_tree.heading(key,text=label);self.queue_tree.column(key,width=width,stretch=key=='disc')
+        scroll=ttk.Scrollbar(area,orient='vertical',command=self.queue_tree.yview);self.queue_tree.configure(yscrollcommand=scroll.set);scroll.pack(side='right',fill='y');self.queue_tree.pack(fill='both',expand=True)
+        self.queue_tree.tag_configure('failed',foreground='#ffb0a6');self.queue_tree.tag_configure('complete',foreground='#8cdda9')
+        self.queue_tree.bind('<<TreeviewSelect>>',lambda _:self.update_queue_selection())
+        self.queue_detail=tk.Label(w,bg=PANEL,fg=MUTED,anchor='w',justify='left',wraplength=650,text='Select a disc to see details.',font=('Segoe UI',10));self.queue_detail.pack(fill='x',padx=16,pady=8)
+        buttons=tk.Frame(w,bg=PANEL);buttons.pack(fill='x',padx=16,pady=(0,14))
+        self.queue_open=ttk.Button(buttons,text='Open files',command=self.open_queue_files,state='disabled');self.queue_open.pack(side='left')
+        self.queue_cancel=ttk.Button(buttons,text='Cancel job',command=self.cancel_queue_job,state='disabled');self.queue_cancel.pack(side='left',padx=8)
+        ttk.Button(buttons,text='Close',command=w.withdraw).pack(side='right')
+        self.refresh_queue_view()
+    def refresh_queue_view(self):
+        rows=list(self.queue_rows.values())
+        active=[r for r in rows if r['state']=='Converting']
+        waiting=sum(r['state'] in ('Waiting','Cancelling') for r in rows)
+        failed=sum(r['state']=='Needs attention' for r in rows)
+        finished=sum(r['state']=='Complete' for r in rows)
+        if active:
+            r=active[0];name=r['name'][:28]+('…' if len(r['name'])>28 else '')
+            summary=f'DVD queue • {name} {r["progress"]:.0f}% • {waiting} waiting'
+        else:summary=f'DVD queue • {waiting} waiting • {finished} complete' if rows else 'DVD queue • No jobs'
+        if failed:summary+=f' • {failed} need attention'
+        self.queue_indicator.configure(text=summary,fg='#ffb0a6' if failed else WHITE if active else MUTED)
+        if self.queue_window is None or not self.queue_window.winfo_exists():return
+        for key,r in self.queue_rows.items():
+            vals=(r['name'],r['state'],f'{r["progress"]:.0f}%')
+            tags=('failed',) if r['state']=='Needs attention' else ('complete',) if r['state']=='Complete' else ()
+            if self.queue_tree.exists(key):self.queue_tree.item(key,values=vals,tags=tags)
+            else:self.queue_tree.insert('','end',iid=key,values=vals,tags=tags)
+        self.update_queue_selection()
+
+    def update_queue_selection(self):
+        sel=self.queue_tree.selection();r=self.queue_rows.get(sel[0]) if sel else None
+        self.queue_detail.configure(text=(r['detail'][:420] if r else 'Select a disc to see details.'))
+        self.queue_open.configure(state='normal' if r and r.get('path') and r['state'] not in ('Waiting','Converting','Cancelling') else 'disabled')
+        self.queue_cancel.configure(state='normal' if r and r['state'] in ('Waiting','Converting') else 'disabled')
+
+    def open_queue_files(self):
+        sel=self.queue_tree.selection()
+        if sel:
+            p=self.queue_rows[sel[0]].get('path')
+            if p:self.open_path(p)
+
+    def cancel_queue_job(self):
+        sel=self.queue_tree.selection()
+        if not sel:return
+        key=sel[0];r=self.queue_rows[key]
+        if messagebox.askyesno('Cancel DVD conversion?',f"Cancel {r['name']}? The local DVD copy and recovery files will be kept.",parent=self.queue_window):
+            if self.dvd_queue.cancel(key):
+                r['state']='Cancelling';r['detail']='Stopping safely; local copy retained.';self.refresh_queue_view()
+
+    def handle_dvd_event(self,key,k,v):
+        if k=='queued':
+            self.queue_rows[key]={'name':v,'state':'Waiting','progress':0,'detail':'DVD copied. Waiting for conversion.','path':None}
+        else:
+            r=self.queue_rows.get(key)
+            if not r:return
+            if k=='started':r.update(state='Converting',detail='Preparing local DVD copy…')
+            elif k=='progress':
+                pct,label=v;r.update(progress=max(r['progress'],max(0,min(99,(pct-20)*100/77))),detail=label)
+            elif k=='phase':r['detail']=v
+            elif k=='engine':r['detail']='Encoder: '+v
+            elif k=='live_source':self.queue_preview_id=key;self.queue_preview_source=v
+            elif k=='live':
+                pct,label,titlepct,_,_=v;r.update(progress=max(r['progress'],max(0,min(99,(pct-20)*100/77))),detail=label)
+                if not self.busy and self.queue_preview_id==key and self.queue_preview_source:
+                    if self.live_target!=self.queue_preview_source:
+                        self.live_generation+=1;self.live_target=self.queue_preview_source;self.live_failures=0;self.live_last=0
+                    self.request_live_frame(titlepct,background=True)
+            elif k=='done':
+                path,count=v;r.update(state='Complete',progress=100,detail=f'{count} file(s) saved to {path}',path=path);self.last_output=path
+            elif k in ('failed','cancelled'):
+                path,detail=v;r.update(state='Needs attention' if k=='failed' else 'Cancelled',detail=detail,path=path);self.last_output=path
+            if k in ('done','failed','cancelled') and self.queue_preview_id==key:
+                self.queue_preview_id=None;self.queue_preview_source=None
+                if not self.busy:self.live_generation+=1;self.live_target=None
+        self.refresh_queue_view()
+
+    def open_path(self,p):
+        p=Path(p)
         if p.is_file():p=p.parent
         if not p.is_dir():raise ValueError('The output folder does not exist yet.')
         if os.name=='nt':os.startfile(p)
         else:subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',str(p)])
+
+    def dispose(self):
+        self.dvd_queue.close()
+        for w in (self.queue_window,self.setup_window):
+            if w is not None and w.winfo_exists():w.destroy()
+        super().dispose()
+
+    def open_output(self):
+        self.open_path(self.last_output or Path(self.dest.get()))
     def close(self):
         if self.busy:
             if messagebox.askyesno('Operation in progress','Cancel the operation? Close the app after cancellation finishes.'):self.cancel_job()
-        else:self.destroy()
+        elif self.has_background_jobs():
+            messagebox.showinfo('DVD queue running','Wait for the DVD queue to finish, or cancel jobs in View queue.')
+        else:self.dispose()
+
+
+def dvd_encoder_options(encoder,automatic=True):
+    quality='18' if encoder=='x264' else '20'
+    args=['-e',encoder,'-q',quality,'--comb-detect','--decomb']
+    if encoder=='x264':args+=['--encoder-preset','veryfast' if automatic else 'fast']
+    elif encoder=='qsv_h264':args+=['--encoder-preset','speed']
+    return args
+
+
+class DvdEngine:
+    """Independent local-only worker: no Tk widgets and no optical drive handle."""
+    command=App.command
+    scan_dvd_titles=App.scan_dvd_titles
+    encode_dvd=App.encode_dvd
+    verify_video=App.verify_video
+    hardware=App.hardware
+    check=App.check
+    def __init__(self):
+        self.events=None;self.stop=threading.Event();self.proc=None
+        self.hb_capabilities={};self.encoder_cache={}
+    def disable_dvd_encoder(self,hb):
+        self.encoder_cache[hb]='x264'
+    def bounded(self,args,timeout=30):
+        self.check()
+        with tempfile.TemporaryFile() as log:
+            p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            self.proc=p;end=time.monotonic()+timeout
+            try:
+                while p.poll() is None:
+                    if self.stop.wait(.1):
+                        p.kill();p.wait();raise Cancelled()
+                    if time.monotonic()>end:
+                        p.kill();p.wait();raise RuntimeError('Encoder test timed out.')
+                log.seek(0);out=log.read().decode(errors='replace')
+                if p.returncode:raise RuntimeError(out[-1200:] or 'Encoder test failed.')
+                return out
+            finally:self.proc=None
+    def select_dvd_encoder(self,hb,stage):
+        if hb in self.encoder_cache:return self.encoder_cache[hb]
+        options=self.hardware(hb)
+        ff=executable('ffmpeg');probe=executable('ffprobe')
+        if not options or not ff or not probe:
+            self.encoder_cache[hb]='x264';return 'x264'
+        self.events.put(('progress',(20,'Testing fastest available encoder (once per session)')))
+        scores={}
+        try:
+            with tempfile.TemporaryDirectory(prefix='encoder-test-',dir=stage) as td:
+                td=Path(td);sample=td/'sample.mp4'
+                # Original synthetic pixels, no disc access and no client material.
+                self.bounded([ff,'-nostdin','-v','error','-f','lavfi','-i','testsrc2=size=720x480:rate=30000/1001','-t','24','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p',str(sample)])
+                for encoder in ['x264',*dict.fromkeys(options)]:
+                    self.check()
+                    out=td/f'{encoder}.mp4';started=time.monotonic()
+                    try:
+                        self.bounded([hb,'-i',str(sample),'-o',str(out),'-f','av_mp4','--crop','0:0:0:0',*dvd_encoder_options(encoder)],timeout=35)
+                        elapsed=time.monotonic()-started
+                        info=json.loads(self.bounded([probe,'-v','error','-show_streams','-show_format','-of','json',str(out)],timeout=12))
+                        dvd_duration_check(info,{'Duration':{'Ticks':24*90000}})
+                        if not any(v.get('codec_type')=='video' and v.get('codec_name')=='h264' for v in info.get('streams',[])):
+                            raise RuntimeError('Test did not produce H.264.')
+                        self.bounded([ff,'-nostdin','-v','error','-xerror','-i',str(out),'-map','0:v:0','-f','null','-'],timeout=12)
+                        scores[encoder]=elapsed
+                    except Cancelled:raise
+                    except Exception:continue
+        except Cancelled:raise
+        except Exception:pass
+        # Require a measurable improvement rather than blindly preferring GPU.
+        cpu=scores.get('x264',float('inf'))
+        hardware=[(t,e) for e,t in scores.items() if e!='x264' and t<cpu*.95]
+        chosen=min(hardware)[1] if hardware else 'x264'
+        self.encoder_cache[hb]=chosen
+        return chosen
+
+
+@dataclass(frozen=True)
+class DvdJob:
+    stage:Path
+    source:Path
+    destination:Path
+    name:str
+    hb:str
+    source_bytes:int
+    stop:threading.Event=field(default_factory=threading.Event,compare=False,repr=False)
+    @property
+    def id(self):return self.stage.name
+
+
+class QueueEvents:
+    def __init__(self,events,key):self.events=events;self.key=key
+    def put(self,event):
+        kind,value=event
+        self.events.put(('dvd_queue',(self.key,kind,value)))
+
+
+class DvdQueue:
+    """One local encode worker. A separate foreground reader can fill its queue."""
+    limit=3
+    def __init__(self,events,preview_lock,engine_factory=DvdEngine):
+        self.events=events;self.preview_lock=preview_lock
+        self.jobs={};self.lock=threading.Lock();self.pending=queue.Queue();self.closed=False
+        self.engine_factory=engine_factory;self.thread=None
+    def pending_count(self):
+        with self.lock:return len(self.jobs)
+    def reserved_bytes(self):
+        with self.lock:return sum(job.source_bytes for job in self.jobs.values())
+    def manifest(self,job,state,detail=''):
+        # Snapshot the original destination/name independently of any later UI edits.
+        temp=job.stage/'Queue job.json.tmp'
+        temp.write_text(json.dumps({'name':job.name,'destination':str(job.destination),
+            'source':str(job.source),'state':state,'detail':detail},indent=2),encoding='utf-8')
+        temp.replace(job.stage/'Queue job.json')
+    def submit(self,job):
+        with self.lock:
+            if self.closed:raise RuntimeError('DVD queue is closed.')
+            if len(self.jobs)>=self.limit:raise RuntimeError('DVD queue is full. Wait for an existing conversion to finish.')
+            if job.id in self.jobs:raise RuntimeError('This DVD is already queued.')
+            self.manifest(job,'waiting')
+            self.jobs[job.id]=job
+            self.events.put(('dvd_queue',(job.id,'queued',job.name)))
+            self.pending.put(job)
+            if self.thread is None:
+                self.thread=threading.Thread(target=self.run,daemon=True,name='OLL DVD conversions');self.thread.start()
+    def cancel(self,key):
+        with self.lock:
+            job=self.jobs.get(key)
+            if job is None:return False
+            job.stop.set()
+            return True
+    def close(self):
+        with self.lock:
+            if self.jobs:raise RuntimeError('Wait for the DVD queue to finish before closing.')
+            if not self.closed:
+                self.closed=True
+                if self.thread is not None:self.pending.put(None)
+    def run(self):
+        engine=None
+        while True:
+            job=self.pending.get()
+            if job is None:return
+            events=QueueEvents(self.events,job.id)
+            try:
+                if job.stop.is_set():raise Cancelled()
+                events.put(('started',None))
+                self.manifest(job,'converting')
+                # Reuse the same engine and benchmark cache across every DVD.
+                if engine is None:engine=self.engine_factory()
+                engine.events=events;engine.stop=job.stop
+                engine.check()
+                outputs=engine.encode_dvd(job.hb,job.source,job.stage,True)
+                engine.check()
+                events.put(('progress',(97,'Saving verified videos')))
+                published=publish_disc_outputs(outputs,job.destination,job.name,engine.check)
+                with self.preview_lock:
+                    shutil.rmtree(job.stage,ignore_errors=True)
+                terminal=('done',(published,len(outputs)))
+            except Cancelled:
+                detail='Cancelled. Local DVD copy and recovery files are retained.'
+                try:self.manifest(job,'cancelled',detail)
+                except OSError:pass
+                terminal=('cancelled',(job.stage,detail))
+            except Exception as e:
+                detail=f'{e}\n\nRecovery folder: {job.stage}'
+                try:self.manifest(job,'needs attention',detail)
+                except OSError:pass
+                terminal=('failed',(job.stage,detail))
+            # Terminal event precedes making the queue available for application exit.
+            with self.lock:
+                events.put(terminal)
+                self.jobs.pop(job.id,None)

@@ -175,7 +175,9 @@ class FakeDvdApp:
     def __init__(self,fail_every=False):
         self.events=queue.Queue();self.preferred_encoder=None;self.attempts=[];self.fail_every=fail_every;self.scan_sources=[];self.encode_sources=[]
     def check(self):pass
-    def hardware(self,hb):raise AssertionError('DVD should not cycle hardware encoders')
+    def hardware(self,hb):raise AssertionError('Legacy direct DVD path should not cycle hardware encoders')
+    def select_dvd_encoder(self,hb,stage):return 'x264'
+    def disable_dvd_encoder(self,hb):raise AssertionError('No hardware encoder in this test')
     def scan_dvd_titles(self,hb,source,reader,log):
         self.scan_sources.append((source,tuple(reader)))
         return [title(1),title(2)]
@@ -233,6 +235,26 @@ class WorkflowTests(unittest.TestCase):
                 app.dvd('HandBrakeCLI',root,stage,True)
             self.assertEqual(len(app.scan_sources),2)
             self.assertEqual(app.attempts,[('1',False),('2',False)])
+
+    def test_hardware_failure_disables_gpu_and_falls_back_on_local_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
+            class HardwareApp(FakeDvdApp):
+                def __init__(self):
+                    super().__init__();self.encoder='qsv_h264';self.encodes=[]
+                def select_dvd_encoder(self,hb,stage):return self.encoder
+                def disable_dvd_encoder(self,hb):self.encoder='x264'
+                def command(self,args,report=None,log_path=None):
+                    self.encodes.append(args[args.index('-e')+1])
+                    if self.encodes[-1]=='qsv_h264':raise RuntimeError('Hardware encode failed')
+                    super().command(args,report,log_path)
+                def verify_video(self,out,t):pass
+            app=HardwareApp()
+            result=app.dvd('HandBrakeCLI',root,stage,True)
+            self.assertEqual(len(result),2)
+            self.assertEqual(app.encodes,['qsv_h264','x264','x264'])
+            self.assertEqual(app.encoder,'x264')
+            self.assertEqual(app.scan_sources,[(stage/'DVD source'/'VIDEO_TS',())])
 
     def test_persistent_failure_keeps_later_verified_title_and_report(self):
         with tempfile.TemporaryDirectory() as td:
