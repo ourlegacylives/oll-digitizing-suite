@@ -109,17 +109,82 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(list(dest.iterdir()),[])
             self.assertTrue(out[0][0].exists())
 
+def make_dvd(root):
+    source=root/'VIDEO_TS';source.mkdir(parents=True)
+    (source/'VIDEO_TS.IFO').write_bytes(b'header')
+    (source/'VTS_01_0.IFO').write_bytes(b'index')
+    (source/'VTS_01_1.VOB').write_bytes(b'synthetic DVD bytes')
+    (source/'VTS_01_0.BUP').write_bytes(b'index')
+    return source
+
+class StagingTests(unittest.TestCase):
+    def test_exact_local_copy_reads_each_dvd_file_once_and_ignores_extras(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';source=make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
+            (source/'irrelevant.dll').write_bytes(b'viewer')
+            (root/'other.html').write_bytes(b'html')
+            expected={p.name:p.read_bytes() for p in source.iterdir() if p.suffix.lower() in ('.ifo','.vob','.bup')}
+            opens=[];original=Path.open
+            def track_open(path,*args,**kwargs):
+                if path.parent==source:opens.append(path.name)
+                return original(path,*args,**kwargs)
+            progress=[]
+            with patch.object(Path,'open',track_open):
+                local=disc.stage_dvd_source(root,stage,report=progress.append)
+            self.assertEqual(local,stage/'DVD source'/'VIDEO_TS')
+            self.assertEqual({p.name:p.read_bytes() for p in local.iterdir()},expected)
+            self.assertCountEqual(opens,expected.keys())
+            self.assertEqual(progress[0],0);self.assertEqual(progress[-1],1)
+            self.assertEqual(progress,sorted(progress))
+            self.assertEqual((source/'irrelevant.dll').read_bytes(),b'viewer')
+
+    def test_read_error_keeps_partial_copy_and_never_starts_encoder(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';source=make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
+            original=Path.open
+            def fail(path,*args,**kwargs):
+                if path==source/'VTS_01_1.VOB':raise OSError('I/O device error')
+                return original(path,*args,**kwargs)
+            app=FakeDvdApp()
+            with patch.object(Path,'open',fail):
+                with self.assertRaisesRegex(RuntimeError,'Could not copy DVD file VTS_01_1.VOB'):
+                    app.dvd('HandBrakeCLI',root,stage,True)
+            self.assertEqual(app.attempts,[])
+            self.assertEqual(app.scan_sources,[])
+            self.assertTrue((stage/'DVD source'/'VIDEO_TS'/'VIDEO_TS.IFO').exists())
+
+    def test_copy_cancel_does_not_start_encoder(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
+            def report(fraction):
+                if fraction>0:raise disc.Cancelled()
+            with self.assertRaises(disc.Cancelled):
+                disc.stage_dvd_source(root,stage,report=report)
+            self.assertTrue(list((stage/'DVD source'/'VIDEO_TS').glob('*.partial')))
+
+    def test_insufficient_space_is_reported_before_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
+            with patch.object(disc.shutil,'disk_usage',return_value=type('Space',(),{'free':0})()):
+                with self.assertRaisesRegex(RuntimeError,'Not enough temporary disk space'):
+                    disc.stage_dvd_source(root,stage)
+            self.assertEqual(list(stage.iterdir()),[])
+
 class FakeDvdApp:
     dvd=disc.App.dvd
     def __init__(self,fail_every=False):
-        self.events=queue.Queue();self.preferred_encoder=None;self.attempts=[];self.fail_every=fail_every
+        self.events=queue.Queue();self.preferred_encoder=None;self.attempts=[];self.fail_every=fail_every;self.scan_sources=[];self.encode_sources=[]
     def check(self):pass
-    def hardware(self,hb):return []
+    def hardware(self,hb):raise AssertionError('DVD should not cycle hardware encoders')
     def scan_dvd_titles(self,hb,source,reader,log):
+        self.scan_sources.append((source,tuple(reader)))
         return [title(1),title(2)]
     def command(self,args,report=None,log_path=None):
         out=Path(args[args.index('-o')+1]);out.write_bytes(b'video')
         self.attempts.append((args[args.index('-t')+1],'--no-dvdnav' in args))
+        self.encode_sources.append(Path(args[args.index('-i')+1]))
+        if report:
+            report('Encoding: task 1 of 1, 10.00 %\nEncoding: task 1 of 1, 90.00 %\n')
     def verify_video(self,out,t):
         if t['Index']==1 and (self.fail_every or not self.attempts[-1][1]):
             raise RuntimeError('DVD title duration mismatch')
@@ -127,14 +192,51 @@ class FakeDvdApp:
 class WorkflowTests(unittest.TestCase):
     def test_dvd_alternate_reader_recovers_then_continues(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td)/'disc';root.mkdir();stage=Path(td)/'stage';stage.mkdir()
+            root=Path(td)/'disc';make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
             app=FakeDvdApp()
             out=app.dvd('HandBrakeCLI',root,stage,True)
             self.assertEqual(app.attempts,[('1',False),('1',True),('2',False)])
             self.assertEqual([p.name for p,_,_ in out],['Title 01.mp4','Title 02.mp4'])
+            local=stage/'DVD source'/'VIDEO_TS'
+            self.assertEqual(app.scan_sources,[(local,()),(local,('--no-dvdnav',))])
+            self.assertEqual(app.encode_sources,[local]*3)
+            events=list(app.events.queue)
+            self.assertTrue(all(v[0]==local for k,v in events if k=='live_source'))
+            progress=[v[0] for k,v in events if k in ('progress','live')]
+            self.assertEqual(progress,sorted(progress))
+
+    def test_physical_disc_not_needed_after_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
+            class EjectedApp(FakeDvdApp):
+                def scan_dvd_titles(self,hb,source,reader,log):
+                    if root.exists():shutil.rmtree(root)
+                    self.assert_local(source)
+                    return super().scan_dvd_titles(hb,source,reader,log)
+                def assert_local(self,source):
+                    assert (source/'VTS_01_1.VOB').read_bytes()==b'synthetic DVD bytes'
+            app=EjectedApp()
+            self.assertEqual(len(app.dvd('HandBrakeCLI',root,stage,True)),2)
+            self.assertFalse(root.exists())
+
+    def test_failed_alternate_scan_is_not_repeated_for_each_title(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
+            class FailedAlternateApp(FakeDvdApp):
+                def scan_dvd_titles(self,hb,source,reader,log):
+                    titles=super().scan_dvd_titles(hb,source,reader,log)
+                    if reader:raise RuntimeError('Alternate reader unavailable')
+                    return titles
+                def verify_video(self,out,t):raise RuntimeError('Duration mismatch')
+            app=FailedAlternateApp()
+            with self.assertRaisesRegex(RuntimeError,'0 of 2 DVD titles verified'):
+                app.dvd('HandBrakeCLI',root,stage,True)
+            self.assertEqual(len(app.scan_sources),2)
+            self.assertEqual(app.attempts,[('1',False),('2',False)])
+
     def test_persistent_failure_keeps_later_verified_title_and_report(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td)/'disc';root.mkdir();stage=Path(td)/'stage';stage.mkdir()
+            root=Path(td)/'disc';make_dvd(root);stage=Path(td)/'stage';stage.mkdir()
             app=FakeDvdApp(fail_every=True)
             with self.assertRaisesRegex(RuntimeError,'1 of 2 DVD titles verified'):
                 app.dvd('HandBrakeCLI',root,stage,True)

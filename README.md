@@ -167,10 +167,10 @@ Windows optical drive must be used to validate hardware behavior.
   only the container duration, plus chapter markers for modest inconsistent
   title metadata, and a decoded sample near the end. A substantial or
   unsupported mismatch remains an error. FFprobe must be available.
-- If a normal DVD encode fails verification, the app retries with software
-  encoding and, where available, HandBrake's alternate DVD reader (after
-  rescanning and checking that it reports the same title). CPU decoding
-  is used even when a hardware encoder is available.
+- DVD encoding uses reliable software H.264. If verification fails, the
+  app tries HandBrake's alternate DVD reader at most once per title, after
+  checking that it reports the same title. All scanning and retries run
+  on the temporary local DVD copy (v2.0.29).
 - An unrecoverable DVD title no longer prevents attempting the other
   titles. If any title fails, the disc is not marked complete or exported
   into the final destination. Click Open output to inspect the recovery
@@ -273,3 +273,31 @@ the feature on an actual capture station before rolling out to all PCs.
   safeguards remain in place. Open output opens the disc folder for grouped
   exports or the containing destination folder for a single file. Prior
   DVD/CD recovery, tape save recovery, and color reconnect are unchanged.
+
+
+### DVD read-once workflow (v2.0.29)
+
+- DVD jobs first copy the DVD-Video files into temporary local storage.
+  The DVD drive is read sequentially; HandBrake title scans, encodes,
+  alternate-reader retries, and live preview samples all use that local
+  copy, rather than seeking or restarting the physical disc.
+- The app waits for any pending drive detection before reading the DVD.
+  Automatic pre-rip previews are disabled for DVDs; Setup still supports
+  a manually requested preview. A preview during encoding samples the
+  local DVD copy.
+- DVD encodes use software H.264 (x264) instead of cycling through the
+  available GPU encoders. At most one alternate-reader retry per title
+  is attempted, and an unsuccessful alternate-reader scan is not
+  repeated for every title. Overall progress includes the copy phase and
+  never resets backward on a local encode retry.
+- A DVD job needs temporary free space sufficient for the DVD files
+  plus the MP4 exports. The app checks the space needed for the copy
+  before reading. Each copied file must match its original size;
+  incomplete copies are not encoded. Physically unreadable DVDs may
+  still require cleaning or another optical drive, and drive firmware
+  can itself retry a damaged sector.
+- Verified exports and recovery behavior remain unchanged. Incomplete
+  copies, local DVD files, verified titles, and diagnostic logs remain
+  in the recovery folder after a failed or cancelled job. Following a
+  completely successful export the temporary copy is removed. Single
+  exports still save directly, multiple outputs save in a disc folder.

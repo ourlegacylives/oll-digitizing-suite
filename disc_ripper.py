@@ -133,6 +133,51 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
         except OSError:pass
     return folder if grouped else written[0]
 
+def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None):
+    """Copy DVD-Video files once, sequentially, before any decoder opens them.
+    Never use a partly copied file as a DVD source; retain it for recovery.
+    """
+    check()
+    source=next((p for p in root.iterdir() if p.is_dir() and p.name.upper()=='VIDEO_TS'),root)
+    entries=[]
+    for p in sorted(source.iterdir(),key=lambda p:p.name.upper()):
+        check()
+        if re.fullmatch(r'(?:VIDEO_TS|VTS_\d{2}_\d{1,2})\.(?:IFO|BUP|VOB)',p.name,re.I) and p.is_file() and not p.is_symlink():
+            entries.append((p,p.stat().st_size))
+    if not entries or not any(p.suffix.lower()=='.vob' for p,_ in entries):
+        raise RuntimeError('No DVD video files were found to copy.')
+    total=sum(size for _,size in entries)
+    if total<=0:raise RuntimeError('The DVD video files are empty.')
+    free=shutil.disk_usage(stage).free
+    if free<total+512*1024**2:
+        raise RuntimeError(f'Not enough temporary disk space to copy this DVD. Free at least {(total+512*1024**2)/1024**3:.1f} GB on the computer and try again.')
+    local=stage/'DVD source'/'VIDEO_TS'
+    local.mkdir(parents=True)
+    copied=0;last_report=0
+    report(0)
+    for path,expected in entries:
+        check()
+        target=local/path.name.upper()
+        partial=local/(target.name+'.partial')
+        size=0
+        try:
+            with path.open('rb') as src,partial.open('xb') as dst:
+                while True:
+                    check()
+                    block=src.read(1024*1024)
+                    if not block:break
+                    dst.write(block);size+=len(block);copied+=len(block)
+                    now=time.monotonic()
+                    if now-last_report>=.25:
+                        report(min(1,copied/total));last_report=now
+            if size!=expected:raise IOError(f'Copied {size} bytes; expected {expected}.')
+            partial.rename(target)
+        except Cancelled:raise
+        except OSError as e:
+            raise RuntimeError(f'Could not copy DVD file {path.name}. The disc or drive may be unreadable, or temporary storage may be unavailable. No incomplete DVD will be encoded. Try cleaning the disc, another drive, or checking free space.\nDetails: {e}') from e
+    check();report(1)
+    return local
+
 def positive_seconds(value):
     try:
         result=float(value)
@@ -322,7 +367,7 @@ def decode_preview(ff, kind, p, width, height):
     raise RuntimeError('\n'.join(errors[-3:]) or 'No DVD video segments found.')
 
 def live_frame(ff, source, seconds, dvd_title=None):
-    # A separate, bounded read-only sample; never write to the optical drive.
+    # A separate, bounded read-only sample. DVD jobs pass the local staging copy.
     args=[ff,'-nostdin','-v','error','-threads','1']
     if dvd_title is not None:
         args+=['-f','dvdvideo','-title',str(dvd_title)]
@@ -338,7 +383,7 @@ class App(Embedded):
     def __init__(self, master):
         super().__init__(master); self.title('OLL Disc Digitizing • 1.14'); self.geometry(f'{min(1180,self.winfo_screenwidth()-60)}x{min(760,self.winfo_screenheight()-100)}'); self.minsize(720,480); self.configure(bg=BG)
         self.events=queue.Queue(); self.stop=threading.Event(); self.busy=False; self.items=[]; self.all_items=[]; self.skipped_items=[]; self.scanned=None; self.proc=None; self.started=None; self.last_update=None; self.eta=None; self.fps=None; self.percent=0
-        self.file_encoder=None; self.preferred_encoder=None; self.hb_capabilities={}; self.preview_token=0; self.preview_proc=None; self.preview_image=None; self.live_target=None; self.live_worker=False; self.live_last=0; self.live_generation=0; self.live_failures=0; self.source=tk.StringVar(); self.dest=tk.StringVar(value=str(Path.home()/'Videos')); self.name=tk.StringVar(value=''); self.audio=tk.StringVar(value='MP3'); self.other=tk.BooleanVar(value=False)
+        self.file_encoder=None; self.preferred_encoder=None; self.hb_capabilities={}; self.preview_token=0; self.preview_proc=None; self.preview_image=None; self.live_target=None; self.live_worker=False; self.live_read_lock=threading.Lock(); self.live_last=0; self.live_generation=0; self.live_failures=0; self.source=tk.StringVar(); self.dest=tk.StringVar(value=str(Path.home()/'Videos')); self.name=tk.StringVar(value=''); self.audio=tk.StringVar(value='MP3'); self.other=tk.BooleanVar(value=False)
         self.report_callback_exception=self.callback_error
         s=ttk.Style(self); s.theme_use('clam')
         s.configure('TButton',background=FIELD,foreground=WHITE,padding=12,font=('Segoe UI',13)); s.map('TButton',background=[('active','#414d63')]); s.configure('Gold.TButton',background=GOLD,foreground=BG,font=('Segoe UI',15,'bold'),padding=14); s.map('Gold.TButton',background=[('disabled','#766343'),('active','#ffd078')]); s.configure('TCombobox',padding=8); s.configure('Treeview',background=PANEL,fieldbackground=PANEL,foreground=WHITE,rowheight=30); s.configure('Treeview.Heading',background=FIELD,foreground=WHITE); s.map('Treeview',background=[('selected',NAVY)]); s.configure('Horizontal.TProgressbar',background=GOLD,troughcolor=FIELD,borderwidth=0)
@@ -432,6 +477,9 @@ class App(Embedded):
         if not self.source.get().strip():raise ValueError('Choose a disc drive first.')
         root=Path(self.source.get()); self.invalidate(); self.status.configure(text='Reading disc…'); self.progress.configure(mode='indeterminate',value=0); self.progress.start(15)
         def work():
+            # Let an already-running detection probe release the optical drive.
+            while self.auto_pending:
+                if self.stop.wait(.1):raise Cancelled()
             for attempt in range(3):
                 self.check()
                 try:
@@ -627,7 +675,8 @@ class App(Embedded):
                 self.events.put(('progress',(97,'Transferring verified disc files')))
                 published=publish_disc_outputs(outputs,dest,name,self.check)
                 # Staged copies are no longer needed after a successful transfer.
-                shutil.rmtree(stage,ignore_errors=True)
+                with self.live_read_lock:
+                    shutil.rmtree(stage,ignore_errors=True)
                 self.events.put(('done',(published,len(outputs),len(skipped))))
             except Cancelled:self.events.put(('partial',stage));raise
             except Exception as e:
@@ -699,44 +748,51 @@ class App(Embedded):
         return titles
 
     def dvd(self,hb,root,stage,automatic):
-        self.events.put(('phase','Scanning DVD titles…'))
-        source=next((p for p in root.iterdir() if p.is_dir() and p.name.upper()=='VIDEO_TS'),root)
+        self.events.put(('phase','Copying DVD to this computer…'))
+        source=stage_dvd_source(root,stage,self.check,lambda fraction:self.events.put(('progress',(20*fraction,'Reading DVD once • saving temporary copy'))))
+        self.events.put(('progress',(20,'DVD copied • scanning local copy…')))
         work=stage/'Attempts';ready=stage/'Verified'
         work.mkdir(exist_ok=True);ready.mkdir(exist_ok=True)
-        reader=[];alternate=None
+        reader=[];alternate=None;alternate_error=None;alternate_scanned=False
         try:titles=self.scan_dvd_titles(hb,source,reader,work/'dvd-scan.log')
         except Cancelled:raise
         except Exception:
-            self.events.put(('phase','Trying another DVD reader…'))
+            self.events.put(('progress',(20,'Trying another reader on local copy…')))
             reader=['--no-dvdnav']
             titles=self.scan_dvd_titles(hb,source,reader,work/'dvd-scan-alternate.log')
         outputs=[];failures=[]
         for i,t in enumerate(titles):
             self.check();idx=t['Index'];duration=hb_duration(t.get('Duration')) or sum(title_chapters(t))
-            self.events.put(('live_source',(source,idx,duration)));label=f'Ripping DVD title {i+1} of {len(titles)} (title {idx})'
-            self.events.put(('progress',(100*i/len(titles),label)))
-            pending=''
+            self.events.put(('live_source',(source,idx,duration)));label=f'Encoding DVD title {i+1} of {len(titles)} • local copy'
+            self.events.put(('progress',(20+75*i/len(titles),label)))
+            pending='';high_water=0;attempt_label=label
             def report(chunk):
-                nonlocal pending
+                nonlocal pending,high_water
                 pending+=chunk
                 lines=re.split(r'[\r\n]',pending);pending=lines.pop()[-8192:]
                 for line in lines:
                     result=hb_progress(line)
                     if result:
-                        pct,fps,eta=result;self.events.put(('live',(100*(i+pct/100)/len(titles),label,pct,fps,eta)))
-            choices=self.hardware(hb) if automatic else []
-            if self.preferred_encoder in choices:choices.remove(self.preferred_encoder);choices.insert(0,self.preferred_encoder)
-            attempts=[(reader,enc,False) for enc in choices+['x264']]
-            # Alternate DVD navigation is attempted only when normal encodes fail.
+                        pct,fps,eta=result;high_water=max(high_water,pct);self.events.put(('live',(20+75*(i+high_water/100)/len(titles),attempt_label,pct,fps,eta)))
+            # DVD video is standard-definition. Reliable software encoding avoids
+            # repeatedly starting a title with incompatible hardware encoders.
+            # At most one alternate-reader retry, exclusively on the local copy.
+            attempts=[(reader,'x264',False)]
+            # Alternate DVD navigation is attempted only when the first encode fails.
             if not reader:attempts.append((['--no-dvdnav'],'x264',True))
             errors=[];success=False
             for n,(read_flags,encoder,needs_scan) in enumerate(attempts,1):
                 self.check()
                 if needs_scan:
-                    self.events.put(('phase',f'Retrying DVD title {idx} with another reader…'))
+                    attempt_label=f'Retrying title {idx} once • local copy only'
+                    self.events.put(('progress',(20+75*(i+high_water/100)/len(titles),attempt_label)))
                     try:
-                        if alternate is None:
-                            alternate=self.scan_dvd_titles(hb,source,read_flags,work/'dvd-scan-alternate.log')
+                        if not alternate_scanned:
+                            alternate_scanned=True
+                            try:alternate=self.scan_dvd_titles(hb,source,read_flags,work/'dvd-scan-alternate.log')
+                            except Cancelled:raise
+                            except Exception as e:alternate_error=str(e)
+                        if alternate_error is not None:raise RuntimeError(alternate_error)
                         match=next((x for x in alternate if x.get('Index')==idx),None)
                         if not match or not same_dvd_title(t,match):
                             raise RuntimeError('Alternate reader did not confirm the same title and duration.')
@@ -745,27 +801,23 @@ class App(Embedded):
                 pending='';self.events.put(('engine',encoder))
                 out=work/f'Title {idx:02} attempt {n}.mp4'
                 base=[hb,'-i',str(source),'-t',str(idx),'-o',str(out),'-f','av_mp4','--all-audio','-E','av_aac','-B','192','--crop','0:0:0:0','--markers',*read_flags]
-                # CPU decoding avoids several GPU-related timestamp and device
-                # failures. Hardware encoding can still be used.
-                options=['-e',encoder,'-q','18' if encoder=='x264' else '20','--comb-detect','--decomb']
-                if encoder=='x264':options+=['--encoder-preset','veryfast' if automatic else 'fast']
-                if encoder=='qsv_h264':options+=['--encoder-preset','speed']
+                options=['-e','x264','-q','18','--comb-detect','--decomb','--encoder-preset','veryfast' if automatic else 'fast']
                 log=work/f'Title {idx:02} attempt {n}.log'
                 try:
                     self.command(base+options,report,log_path=log)
                     self.verify_video(out,t)
                     verified=publish_file(out,ready,f'Title {idx:02}','.mp4',check=self.check)
                     outputs.append((verified,verified.relative_to(ready),True))
-                    self.preferred_encoder=encoder;success=True
+                    success=True
                     break
                 except Cancelled:raise
                 except Exception as e:
                     errors.append(f'{encoder}: {e}')
                     if out.exists():out.rename(out.with_suffix('.review.mp4'))
-                    self.events.put(('phase',f'Title {idx} needs another attempt…'))
+                    self.events.put(('progress',(20+75*(i+high_water/100)/len(titles),f'Title {idx} needs review' if n==len(attempts) else f'Title {idx} needs one local retry')))
             if not success:
                 failures.append(f'Title {idx:02}: {errors[-1] if errors else "Unable to verify"}'+(f' (original: {errors[0]})' if len(errors)>1 else ''))
-            self.events.put(('progress',(100*(i+1)/len(titles),label+(' • finished' if success else ' • needs review'))))
+            self.events.put(('progress',(20+75*(i+1)/len(titles),label+(' • finished' if success else ' • needs review'))))
         if failures:
             report=stage/'DVD recovery report.txt'
             report.write_text(f'{len(outputs)} of {len(titles)} titles verified.\n\n'+'\n\n'.join(failures),encoding='utf-8')
@@ -838,25 +890,26 @@ class App(Embedded):
         self.live_last=now; self.live_worker=True; generation=self.live_generation
         seconds=min(max(0,duration-1),duration*pct/100)
         def work():
-            data=None
-            try:data=live_frame(ff,source,seconds,title)
-            except Exception:
-                if title is not None:
-                    try:
-                        files=preview_candidates('DVD title set',source)
-                        # Only approximate a single title set; never guess across unrelated recordings.
-                        if len({f.name[:6].upper() for f in files})==1 and title==1:
-                            sizes=[f.stat().st_size for f in files]; offset=sum(sizes)*min(.999,pct/100)
-                            for f,size in zip(files,sizes):
-                                if offset<size:
-                                    probe=executable('ffprobe'); local=0
-                                    if probe:
-                                        r=subprocess.run([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',str(f)],capture_output=True,text=True,timeout=3,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-                                        local=max(0,float(r.stdout.strip())*offset/max(1,size)-1)
-                                    data=live_frame(ff,f,local); break
-                                offset-=size
-                    except Exception:pass
-            finally:self.events.put(('live_frame',(generation,data)))
+            with self.live_read_lock:
+                data=None
+                try:data=live_frame(ff,source,seconds,title)
+                except Exception:
+                    if title is not None:
+                        try:
+                            files=preview_candidates('DVD title set',source)
+                            # Only approximate a single title set; never guess across unrelated recordings.
+                            if len({f.name[:6].upper() for f in files})==1 and title==1:
+                                sizes=[f.stat().st_size for f in files]; offset=sum(sizes)*min(.999,pct/100)
+                                for f,size in zip(files,sizes):
+                                    if offset<size:
+                                        probe=executable('ffprobe'); local=0
+                                        if probe:
+                                            r=subprocess.run([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',str(f)],capture_output=True,text=True,timeout=3,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                                            local=max(0,float(r.stdout.strip())*offset/max(1,size)-1)
+                                        data=live_frame(ff,f,local); break
+                                    offset-=size
+                        except Exception:pass
+                finally:self.events.put(('live_frame',(generation,data)))
         threading.Thread(target=work,daemon=True).start()
 
     def auto_preview(self):
@@ -882,7 +935,7 @@ class App(Embedded):
                                 self.status.configure(text='Stopped — track count needs checking'); continue
                         self.after_idle(self.rip_scanned)
                     elif self.items:
-                        first=next((i for i,(kind,p) in enumerate(self.items) if kind in ('Video','Photo','DVD title set')),None)
+                        first=next((i for i,(kind,p) in enumerate(self.items) if kind in ('Video','Photo')),None)
                         if first is not None:
                             self.tree.selection_set(self.tree.get_children()[first]); self.after_idle(self.auto_preview)
                 elif k=='preview':
@@ -897,7 +950,7 @@ class App(Embedded):
                             if not automatic:messagebox.showerror('Preview unavailable',error)
                 elif k=='live_source':
                     self.live_generation+=1; self.live_target=v; self.live_failures=0; self.live_last=0
-                    self.preview_caption.configure(text='Waiting for live preview…')
+                    self.preview_caption.configure(text='DVD preview • local copy' if v[1] is not None else 'Waiting for live preview…')
                 elif k=='live_frame':
                     generation,data=v; self.live_worker=False
                     if self.busy and generation==self.live_generation:
