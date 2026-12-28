@@ -364,7 +364,8 @@ test one actual DVD station before wider deployment.
   duplicated DVD titles or failed attempts can consume extra space.
 - If storage becomes critically low during copying or encoding, the
   incomplete attempt is stopped safely. Final destination free space
-  is checked against the actual verified MP4 bytes before publication.
+  is checked against the actual verified MP4 bytes when a real copy is
+  required (v2.0.32 can move same-volume files without recopying them).
   Failed outputs and local DVD copies remain available for recovery.
 - Queue status distinguishes encoding (including actual title percentage
   and ETA when available), retrying, verification, saving and a possible
@@ -382,3 +383,33 @@ test one actual DVD station before wider deployment.
 - This does not override a physically stalled optical-drive or network
   driver call. The existing read-once DVD workflow, hardware benchmark,
   verification, and per-disc naming behavior remain unchanged.
+
+
+### Fast saving and eliminated redundant copies (v2.0.32)
+
+- Once an MP4 or MP3 has been encoded and verified, the app uses an
+  atomic, exclusive same-volume hard link where supported (such as
+  local NTFS or APFS). The original file is not unlinked until the
+  destination name has been created and verification/commit succeeds.
+  This applies both to moving files into the internal Verified folder
+  and to publishing the final file or disc folder. It avoids reading
+  or writing the media bytes again; after commit it behaves like a
+  same-volume file move.
+- Multi-file exports remain transactional: verified source files stay
+  available until the entire disc export commits. Cancelling or a
+  transfer failure removes the destination entries created by that
+  attempt when possible, without touching existing customer files.
+  Filename collision handling and single-file versus multi-file
+  folder behavior are unchanged.
+- Cross-volume destinations, unsupported filesystems, and NAS shares
+  fall back to exclusive, size-checked copying in 8 MiB chunks. Free
+  space is checked for actual copies; a same-volume move does not
+  need another full output file worth of space. The DVD queue reports
+  byte-based saving progress for these transfers.
+- Video quality settings, original DVD read-once copying, hardware
+  encoder benchmarking, duration/stream verification, storage-based
+  queue admission, stall recovery and cancelled-job recovery remain
+  unchanged. The saving stage can be nearly instantaneous when no
+  physical copy is required, but DVD reading and encoding still take
+  their normal time. A different drive or NAS transfer is limited by
+  real storage/network throughput.

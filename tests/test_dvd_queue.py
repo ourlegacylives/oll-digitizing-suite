@@ -115,11 +115,25 @@ class QueueTests(unittest.TestCase):
         self.release.set();result=self.wait_terminal(12)
         self.assertTrue(all(k=='done' for k,_ in result.values()))
 
+    def test_same_volume_fast_save_does_not_require_an_extra_full_file_of_space(self):
+        job=make_job(self.base,'fastsave')
+        probe=job.destination/'link-probe'
+        try:disc.os.link(job.source/'VTS_01_1.VOB',probe)
+        except OSError:self.skipTest('Local filesystem does not support hard links')
+        else:probe.unlink()
+        self.q.submit(job)
+        self.assertEqual(self.entered.get(timeout=3),'fastsave')
+        with patch.object(disc.shutil,'disk_usage',return_value=type('Space',(),{'free':0})()):
+            self.release.set();result=self.wait_terminal(1)
+        self.assertEqual(result[job.id][0],'done')
+        self.assertEqual((job.destination/'fastsave.mp4').read_bytes(),b'fastsave')
+        self.assertFalse(job.stage.exists())
+
     def test_output_storage_preflight_preserves_verified_video(self):
         job=make_job(self.base,'lowspace')
         self.q.submit(job)
         self.assertEqual(self.entered.get(timeout=3),'lowspace')
-        with patch.object(disc.shutil,'disk_usage',return_value=type('Space',(),{'free':0})()):
+        with patch.object(disc.shutil,'disk_usage',return_value=type('Space',(),{'free':0})()),patch.object(disc,'same_filesystem',return_value=False):
             self.release.set()
             result=self.wait_terminal(1)
         kind,(path,detail)=result[job.id]

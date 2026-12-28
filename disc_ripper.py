@@ -53,29 +53,79 @@ def safe_export_name(stem):
     if re.fullmatch(r'(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])',stem.split('.')[0]):stem='_'+stem
     return stem
 
-def publish_file(source,dest,stem,suffix,remove_source=True,check=lambda:None):
+def same_filesystem(source,dest):
+    """Use a same-volume fast path only when both existing paths agree."""
+    try:return source.stat().st_dev==dest.stat().st_dev and not source.is_symlink()
+    except OSError:return False
+
+def try_fast_link(source,target):
+    # A same-volume hard link creates the complete destination atomically,
+    # without consuming extra media storage or replacing an existing name.
+    # Keeping the original link until the entire export succeeds makes
+    # rollback safe, including when exporting several titles.
+    if not same_filesystem(source,target.parent):return False
+    try:os.link(source,target)
+    except FileExistsError:raise
+    except (OSError,NotImplementedError):
+        # FAT/exFAT, some network shares, permissions and other filesystems
+        # may not support links. Fall back to the normal exclusive copy.
+        return False
+    return True
+
+def check_copy_space(dest,needed):
+    if needed<=0:return
+    free=shutil.disk_usage(dest).free
+    if free<needed:
+        raise InsufficientDvdStorage(f'Not enough space in the output folder. {storage_gb(free)} available; {storage_gb(needed)} needed. Verified files are retained in the recovery folder.')
+
+def publish_file(source,dest,stem,suffix,remove_source=True,check=lambda:None,progress=None):
     # Reserve a unique destination without overwriting an existing customer file.
+    source=Path(source);dest=Path(dest)
     stem=safe_export_name(stem)
+    size=source.stat().st_size
     n=1
     while True:
+        check()
         target=dest/(stem+('' if n==1 else f' ({n})')+suffix)
+        created=False
         try:
-            dst=target.open('xb')
+            if try_fast_link(source,target):
+                created=True
+                if progress:progress(size)
+            else:
+                # Check space only for real copies. A same-volume link needs
+                # no additional file-sized allocation, even on a nearly full disk.
+                if os.path.lexists(target):n+=1;continue
+                check_copy_space(dest,size)
+                with target.open('xb') as dst:
+                    created=True
+                    with source.open('rb') as src:
+                        copied=0
+                        while True:
+                            check();chunk=src.read(8*1024*1024)
+                            if not chunk:break
+                            dst.write(chunk);copied+=len(chunk)
+                            if progress:progress(copied)
+            check()
+            if target.stat().st_size!=size or source.stat().st_size!=size:
+                raise IOError('Transferred file size does not match.')
+            if remove_source:
+                try:source.unlink()
+                except FileNotFoundError:pass
+            return target
         except FileExistsError:
-            n+=1; continue
-        try:
-            with dst, source.open('rb') as src:
-                while True:
-                    check(); chunk=src.read(1024*1024)
-                    if not chunk:break
-                    dst.write(chunk)
-            if target.stat().st_size!=source.stat().st_size:raise IOError('Transferred file size does not match.')
-        except BaseException:
+            if not created:
+                n+=1;continue
+            # A collision after ownership was acquired is an unexpected
+            # error, not permission to touch another existing customer file.
             try:target.unlink()
             except OSError:pass
             raise
-        if remove_source:source.unlink()
-        return target
+        except BaseException:
+            if created:
+                try:target.unlink()
+                except OSError:pass
+            raise
 
 def reserve_album_folder(dest,name):
     stem=safe_export_name(name); n=1
@@ -86,7 +136,7 @@ def reserve_album_folder(dest,name):
 
 def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
     # Give every verified file its requested name locally before attempting NAS
-    # writes. Keep the verified local set until all copies have succeeded.
+    # writes. Keep the verified local set until all transfers have succeeded.
     if not outputs:raise RuntimeError('No complete audio files to export.')
     ready=stage/'Verified';ready.mkdir(exist_ok=True)
     files=[]
@@ -118,17 +168,19 @@ def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
     except OSError:pass
     return folder if grouped else written[0]
 
-def publish_disc_outputs(outputs,dest,name,check=lambda:None):
+def publish_disc_outputs(outputs,dest,name,check=lambda:None,report=None):
     """Publish only explicitly verified outputs; preserve data-disc paths.
 
     Each output is (staged path, relative output path, is_video). A group is
     reserved atomically and completed files are retained locally until every
-    destination copy succeeds.
+    destination transfer succeeds.
     """
     if not outputs:raise RuntimeError('No complete files to export.')
     grouped=len(outputs)>1
+    total=sum(source.stat().st_size for source,_,_ in outputs) if report else 0
     folder=reserve_album_folder(dest,name) if grouped else dest
     written=[];created_dirs=[]
+    transferred=0
     try:
         for source,relative,is_video in outputs:
             check()
@@ -144,7 +196,10 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
             # A lone video retains the user's entered filename; multiple
             # titles/videos keep their individual names in the disc folder.
             stem=name if len(outputs)==1 and is_video else relative.stem
-            written.append(publish_file(source,parent,stem,relative.suffix,remove_source=False,check=check))
+            size=source.stat().st_size if report else 0
+            written.append(publish_file(source,parent,stem,relative.suffix,remove_source=False,check=check,
+                progress=(lambda copied:report(min(1,(transferred+copied)/max(1,total)))) if report else None))
+            transferred+=size
         check()
     except BaseException:
         for target in reversed(written):
@@ -1166,7 +1221,7 @@ class App(Embedded):
             if k=='started':r.update(state='Converting',detail='Preparing local DVD copy…',activity='Preparing')
             elif k=='progress':
                 pct,label=v
-                activity=('Retrying' if 'retry' in label.lower() else 'Verifying' if 'checking' in label.lower() else 'Saving' if 'saving' in label.lower() else 'Scanning' if 'scanning' in label.lower() else 'Encoding')
+                activity=('Retrying' if 'retry' in label.lower() else 'Verifying' if 'checking' in label.lower() else ('Saving '+label.rsplit('•',1)[-1].strip() if '%' in label else 'Saving') if 'saving' in label.lower() else 'Scanning' if 'scanning' in label.lower() else 'Encoding')
                 r.update(progress=max(r['progress'],max(0,min(99,(pct-20)*100/77))),detail=label,activity=activity,watchdog=None)
             elif k=='phase':r['detail']=v
             elif k=='watchdog':
@@ -1428,11 +1483,16 @@ class DvdQueue:
                 outputs=engine.encode_dvd(job.hb,job.source,job.stage,True)
                 engine.check()
                 events.put(('progress',(97,'Saving verified videos')))
-                needed=sum(path.stat().st_size for path,_,_ in outputs)
-                free=shutil.disk_usage(job.destination).free
-                if free<needed:
-                    raise InsufficientDvdStorage(f'Not enough space in the output folder. {storage_gb(free)} available; {storage_gb(needed)} needed. Verified videos are retained in the recovery folder.')
-                published=publish_disc_outputs(outputs,job.destination,job.name,engine.check)
+                needed=sum(path.stat().st_size for path,_,_ in outputs if not same_filesystem(path,job.destination))
+                check_copy_space(job.destination,needed)
+                last_transfer_report=0
+                def transfer_progress(fraction):
+                    nonlocal last_transfer_report
+                    now=time.monotonic()
+                    if fraction>=1 or now-last_transfer_report>=.3:
+                        last_transfer_report=now
+                        events.put(('progress',(97,f'Saving verified videos • {fraction*100:.0f}%')))
+                published=publish_disc_outputs(outputs,job.destination,job.name,engine.check,report=transfer_progress)
                 with self.preview_lock:
                     shutil.rmtree(job.stage,ignore_errors=True)
                 terminal=('done',(published,len(outputs)))
