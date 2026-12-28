@@ -42,7 +42,7 @@ Connect the capture card and tape player. On first use, have an administrator se
 
 ### Discs
 
-Insert a disc, select Digitize a Disc, enter a name and press Start Digitizing. Multi-track audio CDs default to separate MP3 tracks inside a folder named after the disc. You can edit individual track names before ripping, or choose one combined audio file. A single track or merged recording exports as one named MP3 inside its own disc folder. Every DVD, CD and data disc has its own folder, even if it contains one file. Existing folders/files are never overwritten; a repeated name receives a numbered suffix. Wait until the operation finishes before ejecting the disc. The source disc is accessed read-only. Open saved files to find the output.
+Insert a disc, select Digitize a Disc, enter a name and press Start Digitizing. Multi-track audio CDs default to separate MP3 tracks inside a folder named after the disc. You can edit individual track names before ripping, or choose one combined audio file. A single track or merged recording exports as one named MP3 directly into the chosen destination. DVDs and data discs with multiple exportable files save in a named folder; single-file exports need no extra folder. Data discs automatically skip likely software and website clutter, with an Include all data-disc files option in Setup. Existing folders/files are never overwritten; a repeated name receives a numbered suffix. Wait until the operation finishes before ejecting the disc. The source disc is accessed read-only. Open saved files to find the output.
 
 Default destination is `Videos/OLL Digitizing` on Windows and `Movies/OLL Digitizing` on Mac; tapes normally go in a `Tapes` subfolder.
 
@@ -152,10 +152,10 @@ Windows optical drive must be used to validate hardware behavior.
 - A DVD with more than one successfully verified title is exported as a
   folder named after the File name field, with Title 01.mp4, Title 02.mp4,
   etc. (actual title numbers are retained). Single-title DVDs and single
-  video files use the entered name inside their own disc folder (as of v2.0.27).
-- Data discs and discs containing video files are
+  video files use the entered name directly in the destination.
+- Discs containing multiple exportable files are
   exported into one named folder. Data files keep their original names,
-  extensions and directory structure; supported video files are converted
+  extensions and (for multi-file exports) directory structure; supported video files are converted
   to MP4, keeping their original stems inside the folder. Audio files on
   data discs are copied as data, not combined as CD tracks. Actual audio
   CDs retain the separate-tracks or merged-MP3 workflow.
@@ -248,15 +248,28 @@ blank screens, repeated retries, and graceful capture interruption; test
 the feature on an actual capture station before rolling out to all PCs.
 
 
-### One folder for every disc (v2.0.27)
+### Single-file exports and data-disc cleanup (v2.0.28)
 
-Every DVD, audio CD and data disc now saves to a new folder named after
-the File name field, regardless of the number of exported files or
-whether an audio CD uses separate tracks or a merged MP3. Data-disc
-subdirectories and original file names are preserved, including a
-single data file. A single video or merged/single-track audio MP3 keeps
-the entered file name inside that folder. Multi-title/track discs retain
-individual title/track names. If the folder exists, OLL creates a unique
-numbered folder rather than mixing two discs; Open output opens the
-folder for the disc just saved. Prior DVD/CD recovery, tape save recovery,
-and color reconnect remain unchanged.
+- A single DVD title, video, or audio CD output (including a merged MP3)
+  saves directly in the chosen destination using the entered name. A
+  single non-video data file saves there under its original filename.
+- Multiple exportable files are grouped inside one uniquely named disc
+  folder, preserving data-disc filenames and subdirectories and keeping
+  the individual DVD titles or chosen CD track names. The folder decision
+  counts exported files, not the number of files found on the disc.
+- Data-disc scanning normally keeps recognized photos, video, audio, and
+  common standalone documents, such as PDF, Word, Excel, PowerPoint, and
+  text files. It skips unsupported/ancillary formats (including PSD,
+  HTML, DLL, EXE, CSS, and JavaScript), known system files, and obvious UI
+  graphics inside companion HTML resource folders. Recognized personal
+  media in those folders is otherwise retained.
+- Filtering is a heuristic, not a guarantee of relevance. Setup >
+  Include all data-disc files (advanced) disables the filter for unusual
+  discs. It defaults to off when the disc digitizer opens. The scan and
+  completed-export messages show the skipped count. When only filtered
+  files remain, the app explains how to enable the override rather than
+  reporting a successful export. The original disc is never modified.
+- All existing read verification, recovery, unique naming, and cancellation
+  safeguards remain in place. Open output opens the disc folder for grouped
+  exports or the containing destination folder for a single file. Prior
+  DVD/CD recovery, tape save recovery, and color reconnect are unchanged.

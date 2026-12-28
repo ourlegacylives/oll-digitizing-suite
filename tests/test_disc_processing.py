@@ -27,14 +27,29 @@ class DiscOutputTests(unittest.TestCase):
             self.assertEqual(folder,dest/'Family CD')
             self.assertEqual(sorted(p.name for p in folder.iterdir()),['Grandma interview.mp3','Track 02.mp3'])
             self.assertEqual(list(dest.iterdir()),[folder])
-    def test_single_and_merged_file_have_disc_folder(self):
+    def test_single_and_merged_file_export_directly(self):
         for mode in ('merge','separate'):
             with tempfile.TemporaryDirectory() as td:
                 files,stage,dest=self.create(Path(td),['Family'])
-                folder=disc.publish_audio_outputs(files,stage,dest,'Family',mode)
-                self.assertEqual(folder,dest/'Family')
-                self.assertTrue((folder/'Family.mp3').is_file())
-                self.assertEqual(list(dest.iterdir()),[folder])
+                file=disc.publish_audio_outputs(files,stage,dest,'Family',mode)
+                self.assertEqual(file,dest/'Family.mp3')
+                self.assertTrue(file.is_file())
+                self.assertEqual(list(dest.iterdir()),[file])
+    def test_single_audio_existing_file_and_cancel(self):
+        with tempfile.TemporaryDirectory() as td:
+            files,stage,dest=self.create(Path(td),['Family'])
+            old=dest/'Family.mp3';old.write_bytes(b'original')
+            def check():
+                if (dest/'Family (2).mp3').exists():raise disc.Cancelled()
+            with self.assertRaises(disc.Cancelled):
+                disc.publish_audio_outputs(files,stage,dest,'Family','merge',check)
+            self.assertEqual(list(dest.iterdir()),[old])
+            self.assertEqual(old.read_bytes(),b'original')
+            verified=stage/'Verified'/'Family.mp3'
+            self.assertTrue(verified.exists())
+            file=disc.publish_audio_outputs([(verified,'Family')],stage,dest,'Family','merge')
+            self.assertEqual(file,dest/'Family (2).mp3')
+            self.assertEqual(old.read_bytes(),b'original')
     def test_same_name_never_overwrites_existing_album(self):
         with tempfile.TemporaryDirectory() as td:
             files,stage,dest=self.create(Path(td),['Track 01','Track 02'])

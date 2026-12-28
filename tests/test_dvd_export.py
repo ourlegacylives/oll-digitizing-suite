@@ -59,12 +59,13 @@ class OutputTests(unittest.TestCase):
             folder=disc.publish_disc_outputs(out,dest,'Family memories')
             self.assertEqual(folder,dest/'Family memories')
             self.assertEqual(sorted(p.name for p in folder.iterdir()),['Title 01.mp4','Title 02.mp4'])
-    def test_single_video_named_in_disc_folder(self):
+    def test_single_video_named_directly(self):
         with tempfile.TemporaryDirectory() as td:
             dest,out=self.create(Path(td),[('Title 03.mp4',True)])
-            folder=disc.publish_disc_outputs(out,dest,'Wedding')
-            self.assertEqual(folder,dest/'Wedding')
-            self.assertEqual((folder/'Wedding.mp4').read_bytes(),b'file0')
+            file=disc.publish_disc_outputs(out,dest,'Wedding')
+            self.assertEqual(file,dest/'Wedding.mp4')
+            self.assertEqual(file.read_bytes(),b'file0')
+            self.assertEqual(list(dest.iterdir()),[file])
     def test_mixed_data_preserves_original_structure(self):
         with tempfile.TemporaryDirectory() as td:
             dest,out=self.create(Path(td),[('A/photo.jpg',False),('B/photo.jpg',False),('B/movie.mp4',True),('notes.txt',False),('sound.wav',False)])
@@ -84,24 +85,25 @@ class OutputTests(unittest.TestCase):
     def test_single_data_file_preserves_name(self):
         with tempfile.TemporaryDirectory() as td:
             dest,out=self.create(Path(td),[('A/notes.txt',False)])
-            folder=disc.publish_disc_outputs(out,dest,'Disc')
-            self.assertEqual(folder,dest/'Disc')
-            self.assertTrue((folder/'A'/'notes.txt').exists())
+            file=disc.publish_disc_outputs(out,dest,'Disc')
+            self.assertEqual(file,dest/'notes.txt')
+            self.assertTrue(file.exists())
+            self.assertEqual(list(dest.iterdir()),[file])
 
-    def test_single_disc_collision_gets_separate_folder(self):
+    def test_single_disc_collision_gets_numbered_file(self):
         with tempfile.TemporaryDirectory() as td:
             dest,out=self.create(Path(td),[('Title 01.mp4',True)])
-            old=dest/'Wedding';old.mkdir();(old/'Wedding.mp4').write_bytes(b'original')
-            folder=disc.publish_disc_outputs(out,dest,'Wedding')
-            self.assertEqual(folder,dest/'Wedding (2)')
-            self.assertEqual((folder/'Wedding.mp4').read_bytes(),b'file0')
-            self.assertEqual((old/'Wedding.mp4').read_bytes(),b'original')
+            old=dest/'Wedding.mp4';old.write_bytes(b'original')
+            file=disc.publish_disc_outputs(out,dest,'Wedding')
+            self.assertEqual(file,dest/'Wedding (2).mp4')
+            self.assertEqual(file.read_bytes(),b'file0')
+            self.assertEqual(old.read_bytes(),b'original')
 
-    def test_single_file_cancel_rolls_back_new_folder(self):
+    def test_single_file_cancel_rolls_back_new_file(self):
         with tempfile.TemporaryDirectory() as td:
             dest,out=self.create(Path(td),[('A/notes.txt',False)])
             def check():
-                if (dest/'Data'/'A'/'notes.txt').exists():raise disc.Cancelled()
+                if (dest/'notes.txt').exists():raise disc.Cancelled()
             with self.assertRaises(disc.Cancelled):
                 disc.publish_disc_outputs(out,dest,'Data',check)
             self.assertEqual(list(dest.iterdir()),[])

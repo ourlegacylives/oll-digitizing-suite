@@ -10,8 +10,13 @@ from tkinter import ttk, filedialog, messagebox
 BG='#101521'; PANEL='#1b2434'; FIELD='#2b384d'; NAVY='#1c2754'; GOLD='#f9b43b'; WHITE='#f5f7fc'; MUTED='#aebbd0'
 ROOT=Path(__file__).resolve().parent
 VIDEO={'.mp4','.mov','.avi','.mpeg','.mpg','.m4v','.wmv','.mts','.m2ts','.mkv','.dat','.vob','.3gp','.asf','.webm','.mod','.ts'}
-PHOTO={'.jpg','.jpeg','.png','.tif','.tiff','.bmp','.gif','.heic','.webp','.pcd','.raw','.cr2','.nef'}
-AUDIO={'.wav','.mp3','.flac','.m4a','.wma','.ogg','.aac','.aiff','.aif','.mp2','.opus','.m4b','.au','.aifc'}
+PHOTO={'.jpg','.jpeg','.jpe','.png','.tif','.tiff','.bmp','.gif','.heic','.heif','.webp','.pcd','.raw','.cr2','.cr3','.nef','.dng','.arw','.orf','.rw2','.raf','.avif','.jp2','.j2k'}
+AUDIO={'.wav','.mp3','.flac','.m4a','.wma','.ogg','.aac','.aiff','.aif','.mp2','.opus','.m4b','.au','.aifc','.mid','.midi','.ape','.amr','.ac3','.caf'}
+DOCUMENT={'.pdf','.txt','.rtf','.doc','.docx','.xls','.xlsx','.ppt','.pptx','.odt','.ods','.odp','.csv','.wpd','.pages','.numbers','.key','.epub','.eml','.msg'}
+SYSTEM_DIRS={'__macosx','system volume information','$recycle.bin','recycler','.trashes','.spotlight-v100','.fseventsd'}
+SYSTEM_FILES={'thumbs.db','desktop.ini','.ds_store','autorun.inf','readme.htm','readme.html'}
+WEB_UI_IMAGE=re.compile(r'(?i)(?:button|btn|icon|nav|sprite|spacer|pixel|arrow|bullet|separator|divider|loading|spinner|favicon|blank)(?:[_ -].*|\d+)?')
+
 class Cancelled(Exception): pass
 
 def safe_export_name(stem):
@@ -58,8 +63,9 @@ def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
     files=[]
     for source,stem in outputs:
         check();files.append(source if source.parent==ready else publish_file(source,ready,stem,'.mp3',check=check))
-    # One disc always owns a dedicated folder, including a single or merged track.
-    folder=reserve_album_folder(dest,name)
+    # Group only when there is more than one exported file.
+    grouped=len(files)>1
+    folder=reserve_album_folder(dest,name) if grouped else dest
     written=[]
     try:
         for source in files:
@@ -72,15 +78,16 @@ def publish_audio_outputs(outputs,stage,dest,name,mode,check=lambda:None):
         for target in written:
             try:target.unlink()
             except OSError:pass
-        try:folder.rmdir()
-        except OSError:pass
+        if grouped:
+            try:folder.rmdir()
+            except OSError:pass
         raise
     for source in files:
         try:source.unlink()
         except OSError:pass
     try:ready.rmdir()
     except OSError:pass
-    return folder
+    return folder if grouped else written[0]
 
 def publish_disc_outputs(outputs,dest,name,check=lambda:None):
     """Publish only explicitly verified outputs; preserve data-disc paths.
@@ -90,7 +97,8 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
     destination copy succeeds.
     """
     if not outputs:raise RuntimeError('No complete files to export.')
-    folder=reserve_album_folder(dest,name)
+    grouped=len(outputs)>1
+    folder=reserve_album_folder(dest,name) if grouped else dest
     written=[];created_dirs=[]
     try:
         for source,relative,is_video in outputs:
@@ -99,8 +107,8 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
             if relative.is_absolute() or not relative.name or '..' in relative.parts:
                 raise ValueError('Unsafe disc file path.')
             parent=folder
-            # Keep source subdirectories, even for one data-disc file.
-            for part in relative.parts[:-1]:
+            # Preserve the data-disc directory tree only for multi-file exports.
+            for part in (relative.parts[:-1] if grouped else ()):
                 parent=parent/safe_export_name(part)
                 if not parent.exists():
                     parent.mkdir();created_dirs.append(parent)
@@ -116,13 +124,14 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
         for directory in reversed(created_dirs):
             try:directory.rmdir()
             except OSError:pass
-        try:folder.rmdir()
-        except OSError:pass
+        if grouped:
+            try:folder.rmdir()
+            except OSError:pass
         raise
     for source,_,_ in outputs:
         try:source.unlink()
         except OSError:pass
-    return folder
+    return folder if grouped else written[0]
 
 def positive_seconds(value):
     try:
@@ -246,10 +255,37 @@ def scan(root):
         elif ext in VIDEO: kind='Video' if ext!='.dat' or p.parent.name.upper() in ('MPEGAV','MPEG2') else 'Other file'
         elif ext in PHOTO: kind='Photo'
         elif ext in AUDIO: kind='Audio file'
+        elif ext in DOCUMENT: kind='Document'
         else: kind='Other file'
         items.append((kind,p))
     if not items: raise ValueError('No readable files were found. Audio CDs require a drive that exposes CDA tracks in Windows Explorer.')
     return items
+
+def select_disc_items(root,items,include_all=False):
+    """Keep likely customer files; skip ancillary data by default, never delete it.
+
+    Preserve recognized media even inside website/album directories. Only skip
+    known system paths or obvious UI graphics in an actual HTML companion bundle.
+    The Setup override restores every scanned file, regardless of extension.
+    """
+    if include_all or any(kind in ('DVD title set','Audio CD track','Mac audio CD track') for kind,_ in items):
+        return list(items),[]
+    html_companions=set()
+    for _,path in items:
+        if path.suffix.casefold() in ('.html','.htm','.xhtml'):
+            for ending in ('_files','-files','.files','_fichiers'):
+                html_companions.add((path.parent/path.stem).as_posix().casefold()+ending)
+    kept=[];skipped=[]
+    for kind,path in items:
+        rel=path.relative_to(root)
+        system=any(part.casefold() in SYSTEM_DIRS for part in rel.parts[:-1]) or path.name.casefold() in SYSTEM_FILES or path.name.startswith('._')
+        web_icon=(kind=='Photo' and WEB_UI_IMAGE.fullmatch(path.stem) and
+                  any(parent.as_posix().casefold() in html_companions for parent in path.parents))
+        if kind=='Other file' or system or web_icon:
+            skipped.append((kind,path))
+        else:
+            kept.append((kind,path))
+    return kept,skipped
 
 def clock(seconds):
     if seconds is None or seconds < 0: return '—'
@@ -301,8 +337,8 @@ from embedded import Embedded
 class App(Embedded):
     def __init__(self, master):
         super().__init__(master); self.title('OLL Disc Digitizing • 1.14'); self.geometry(f'{min(1180,self.winfo_screenwidth()-60)}x{min(760,self.winfo_screenheight()-100)}'); self.minsize(720,480); self.configure(bg=BG)
-        self.events=queue.Queue(); self.stop=threading.Event(); self.busy=False; self.items=[]; self.scanned=None; self.proc=None; self.started=None; self.last_update=None; self.eta=None; self.fps=None; self.percent=0
-        self.file_encoder=None; self.preferred_encoder=None; self.hb_capabilities={}; self.preview_token=0; self.preview_proc=None; self.preview_image=None; self.live_target=None; self.live_worker=False; self.live_last=0; self.live_generation=0; self.live_failures=0; self.source=tk.StringVar(); self.dest=tk.StringVar(value=str(Path.home()/'Videos')); self.name=tk.StringVar(value=''); self.audio=tk.StringVar(value='MP3'); self.other=tk.BooleanVar(value=True)
+        self.events=queue.Queue(); self.stop=threading.Event(); self.busy=False; self.items=[]; self.all_items=[]; self.skipped_items=[]; self.scanned=None; self.proc=None; self.started=None; self.last_update=None; self.eta=None; self.fps=None; self.percent=0
+        self.file_encoder=None; self.preferred_encoder=None; self.hb_capabilities={}; self.preview_token=0; self.preview_proc=None; self.preview_image=None; self.live_target=None; self.live_worker=False; self.live_last=0; self.live_generation=0; self.live_failures=0; self.source=tk.StringVar(); self.dest=tk.StringVar(value=str(Path.home()/'Videos')); self.name=tk.StringVar(value=''); self.audio=tk.StringVar(value='MP3'); self.other=tk.BooleanVar(value=False)
         self.report_callback_exception=self.callback_error
         s=ttk.Style(self); s.theme_use('clam')
         s.configure('TButton',background=FIELD,foreground=WHITE,padding=12,font=('Segoe UI',13)); s.map('TButton',background=[('active','#414d63')]); s.configure('Gold.TButton',background=GOLD,foreground=BG,font=('Segoe UI',15,'bold'),padding=14); s.map('Gold.TButton',background=[('disabled','#766343'),('active','#ffd078')]); s.configure('TCombobox',padding=8); s.configure('Treeview',background=PANEL,fieldbackground=PANEL,foreground=WHITE,rowheight=30); s.configure('Treeview.Heading',background=FIELD,foreground=WHITE); s.map('Treeview',background=[('selected',NAVY)]); s.configure('Horizontal.TProgressbar',background=GOLD,troughcolor=FIELD,borderwidth=0)
@@ -317,16 +353,29 @@ class App(Embedded):
         self.status=self.label(footer,'Ready',16,GOLD,BG); self.status.pack(anchor='w'); self.progress=ttk.Progressbar(footer,maximum=100); self.progress.pack(fill='x',pady=(5,3)); self.metrics=self.label(footer,'',11,MUTED,BG); self.metrics.pack(anchor='w'); self.notice=self.label(footer,'Source disc protected • Read-only',10,'#65cf91',BG); self.notice.pack(anchor='w')
         row=tk.Frame(footer,bg=BG); row.pack(fill='x',pady=(8,0)); self.start=ttk.Button(row,text='Start Ripping',style='Gold.TButton',command=self.start_rip,state='disabled'); self.start.pack(side='left',fill='x',expand=True); self.cancel=ttk.Button(row,text='Cancel',command=self.cancel_job,state='disabled'); self.cancel.pack(side='left',padx=8); ttk.Button(row,text='Open output',command=self.open_output).pack(side='left'); self.settings=ttk.Button(row,text='Setup',command=self.show_setup); self.settings.pack(side='right',padx=(8,0))
         self.preview_caption=self.label(body,'Disc preview',10,MUTED,BG); self.preview_caption.pack(anchor='w',pady=(6,0)); self.preview=tk.Label(body,bg='black',fg=WHITE,text='Preview will appear here',font=('Segoe UI',15)); self.preview.pack(fill='both',expand=True,pady=12); self.preview.bind('<Double-Button-1>',lambda e:self.preview_selected())
-        self.setup_window=tk.Toplevel(self); self.setup_window.withdraw(); self.setup_window.title('Disc setup'); self.setup_window.geometry('650x420'); self.setup_window.configure(bg=PANEL); self.setup_window.transient(self.root); self.setup_window.protocol('WM_DELETE_WINDOW',self.setup_window.withdraw)
+        self.setup_window=tk.Toplevel(self); self.setup_window.withdraw(); self.setup_window.title('Disc setup'); self.setup_window.geometry('650x500'); self.setup_window.configure(bg=PANEL); self.setup_window.transient(self.root); self.setup_window.protocol('WM_DELETE_WINDOW',self.setup_window.withdraw)
         panel=tk.Frame(self.setup_window,bg=PANEL,padx=16,pady=12); panel.pack(fill='both',expand=True); self.label(panel,'Disc drive',13).pack(anchor='w'); self.combo=ttk.Combobox(panel,textvariable=self.source,state='readonly'); self.combo.pack(fill='x'); self.scanbtn=ttk.Button(panel,text='Retry reading disc',command=self.start_scan); self.scanbtn.pack(anchor='w',pady=8)
+        self.include_all_btn=tk.Checkbutton(panel,text='Include all data-disc files (advanced)',variable=self.other,command=self.update_disc_selection,bg=PANEL,fg=WHITE,activebackground=PANEL,activeforeground=WHITE,selectcolor=FIELD,font=('Segoe UI',11),anchor='w')
+        self.include_all_btn.pack(fill='x',pady=(0,2))
+        self.label(panel,'Normally, only media and common documents are saved.',10,MUTED).pack(anchor='w',pady=(0,8))
         self.tree=ttk.Treeview(panel,height=4,columns=('type','file'),show='headings',selectmode='browse'); self.tree.heading('type',text='Type'); self.tree.heading('file',text='File / title'); self.tree.column('type',width=130,stretch=False); self.tree.column('file',width=280); self.tree.pack(fill='both',expand=True); self.previewbtn=ttk.Button(panel,text='Preview selected',command=self.preview_selected); self.previewbtn.pack(anchor='w',pady=8); ttk.Button(panel,text='Close setup',command=self.setup_window.withdraw).pack(anchor='e')
         self.last_output=None; self.auto_key=None; self.auto_pending=False; self.refresh(); self.source.trace_add('write',self.invalidate); self.after(500,self.auto_detect); self.after(100,self.poll); self.protocol('WM_DELETE_WINDOW',self.close)
     def show_setup(self):
         self.setup_window.deiconify(); self.setup_window.lift()
     def label(self,p,t,size=11,color=WHITE,bg=PANEL,bold=False): return tk.Label(p,text=t,font=('Segoe UI',size,'bold' if bold else 'normal'),fg=color,bg=bg,anchor='w')
     def callback_error(self,*exc): messagebox.showerror('Something went wrong',str(exc[1]))
+    def update_disc_selection(self):
+        if self.scanned is None:return
+        self.items,self.skipped_items=select_disc_items(self.scanned,self.all_items,self.other.get())
+        self.tree.delete(*self.tree.get_children())
+        for kind,p in self.items:self.tree.insert('', 'end',values=(kind,str(p.relative_to(self.scanned))))
+        count=len(self.items); skipped=len(self.skipped_items)
+        if count:
+            self.summary.configure(text=f'{count} items to export'+(f' • {skipped} extra files skipped' if skipped else ' • All files included' if self.other.get() else '')+' • Ready')
+        else:
+            self.summary.configure(text=f'No media/documents found • {skipped} extra files skipped')
     def invalidate(self,*_):
-        self.preview_token+=1; self.preview.configure(image='',text='Preview will appear here',height=3); self.scanned=None; self.items=[]; self.start.configure(state='normal' if self.source.get() and not self.busy else 'disabled'); self.tree.delete(*self.tree.get_children()); self.summary.configure(text='Waiting to read disc…')
+        self.preview_token+=1; self.preview.configure(image='',text='Preview will appear here',height=3); self.scanned=None; self.items=[]; self.all_items=[]; self.skipped_items=[]; self.start.configure(state='normal' if self.source.get() and not self.busy else 'disabled'); self.tree.delete(*self.tree.get_children()); self.summary.configure(text='Waiting to read disc…')
     def refresh(self):
         if self.busy:return
         d=drives(); self.combo.configure(values=d)
@@ -365,7 +414,7 @@ class App(Embedded):
         self.live_generation+=1; self.live_target=None; self.live_failures=0; self.live_last=0
         self.preview_caption.configure(text='Disc preview')
         self.name_entry.configure(state='disabled' if b else 'normal')
-        self.previewbtn.configure(state='disabled' if b else 'normal')
+        self.previewbtn.configure(state='disabled' if b else 'normal'); self.include_all_btn.configure(state='disabled' if b else 'normal')
         if b:self.preview_token+=1
         if not b:self.progress.stop(); self.progress.configure(mode='determinate')
         self.scanbtn.configure(state='disabled' if b else 'normal'); self.cancel.configure(state='normal' if b else 'disabled'); self.combo.configure(state='disabled' if b else 'readonly'); self.destbtn.configure(state='disabled' if b else 'normal'); self.start.configure(state='normal' if not b and self.source.get() else 'disabled')
@@ -457,8 +506,11 @@ class App(Embedded):
         if self.busy or not self.scanned:return
         if self.preview_proc is not None:raise ValueError('Wait for the preview to finish.')
         automatic=True
-        root=self.scanned; items=[(k,p) for k,p in self.items if k!='Other file' or self.other.get()]; dest=Path(self.dest.get()).expanduser().resolve(); name=re.sub(r'[<>:\x22/\\|?*\x00-\x1f]','_',self.name.get()).strip(' .') or 'Video'; audio=self.audio.get(); ff=executable('ffmpeg'); hb=executable('HandBrakeCLI')
-        if not items:raise ValueError('There are no files selected for export.')
+        root=self.scanned; items,skipped=select_disc_items(root,self.all_items,self.other.get()); dest=Path(self.dest.get()).expanduser().resolve(); name=re.sub(r'[<>:\x22/\\|?*\x00-\x1f]','_',self.name.get()).strip(' .') or 'Video'; audio=self.audio.get(); ff=executable('ffmpeg'); hb=executable('HandBrakeCLI')
+        if not items:
+            self.status.configure(text='No media or documents to export')
+            messagebox.showinfo('Nothing to export','Only extra or unsupported data files were found. Nothing was changed on the disc.\n\nTo copy everything, open Setup and check Include all data-disc files, then try again.')
+            return
         cd_tracks=[(k,p) for k,p in items if k in ('Audio CD track','Mac audio CD track')]
         if cd_tracks:items=cd_tracks
         audio_only=bool(cd_tracks)
@@ -576,7 +628,7 @@ class App(Embedded):
                 published=publish_disc_outputs(outputs,dest,name,self.check)
                 # Staged copies are no longer needed after a successful transfer.
                 shutil.rmtree(stage,ignore_errors=True)
-                self.events.put(('done',published))
+                self.events.put(('done',(published,len(outputs),len(skipped))))
             except Cancelled:self.events.put(('partial',stage));raise
             except Exception as e:
                 self.events.put(('partial',stage))
@@ -821,9 +873,8 @@ class App(Embedded):
                         if key is None:self.invalidate(); self.status.configure(text='Insert a disc'); self.summary.configure(text='Insert a disc to begin.')
                         else:self.start_scan()
                 elif k=='scan':
-                    self.scanned,self.items,rip_after=v; self.tree.delete(*self.tree.get_children());
-                    for kind,p in self.items:self.tree.insert('', 'end',values=(kind,str(p.relative_to(self.scanned))))
-                    self.summary.configure(text=f'{len(self.items)} items found • Ready to rip'); self.status.configure(text='Ready to rip'); self.set_busy(False)
+                    self.scanned,self.all_items,rip_after=v; self.update_disc_selection()
+                    self.status.configure(text='Ready to rip' if self.items else 'No media or documents found'); self.set_busy(False)
                     if rip_after:
                         audio_items=[(kind,p) for kind,p in self.items if kind in ('Audio CD track','Mac audio CD track')]
                         if len(audio_items)==1 and not any(kind in ('Video','DVD title set') for kind,p in self.items):
@@ -868,7 +919,11 @@ class App(Embedded):
                     pct,label,titlepct,self.fps,self.eta=v; self.percent=pct; self.last_update=time.monotonic(); self.progress.configure(value=pct); self.status.configure(text=f'{label} • {titlepct:.1f}%'); self.request_live_frame(titlepct)
                 elif k=='audio_done':
                     dest,count,seconds,mode=v; self.last_output=dest; self.percent=100; self.progress.configure(value=100); self.status.configure(text=f'Completed: {count} audio tracks/files'); self.set_busy(False); messagebox.showinfo('Disc complete',f'{count} audio tracks/files exported ({mode}) • {clock(seconds)}\n\nFiles saved to:\n{dest}')
-                elif k=='done':self.last_output=v;self.percent=100;self.progress.configure(value=100);self.status.configure(text='Completed successfully');self.set_busy(False);messagebox.showinfo('Disc complete',f'Files saved to:\n{v}')
+                elif k=='done':
+                    path,count,skipped=v; self.last_output=path;self.percent=100;self.progress.configure(value=100);self.set_busy(False)
+                    details=f'{count} file'+('s' if count!=1 else '')+' saved'+(f' • {skipped} extra files skipped' if skipped else '')
+                    self.status.configure(text=details)
+                    messagebox.showinfo('Disc complete',f'{details}\n\nSaved to:\n{path}')
                 elif k=='error':self.status.configure(text='Unable to read or export disc');self.set_busy(False);messagebox.showerror('Disc needs attention',v)
                 elif k=='partial':self.last_output=v
                 elif k=='cancelled':self.status.configure(text='Cancelled • incomplete files retained if created');self.set_busy(False)
@@ -883,6 +938,7 @@ class App(Embedded):
             self.after(100,self.poll)
     def open_output(self):
         p=self.last_output or Path(self.dest.get());
+        if p.is_file():p=p.parent
         if not p.is_dir():raise ValueError('The output folder does not exist yet.')
         if os.name=='nt':os.startfile(p)
         else:subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',str(p)])
