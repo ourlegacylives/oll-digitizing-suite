@@ -1,5 +1,6 @@
 import json
 import queue
+import sys
 import tempfile
 import threading
 import time
@@ -105,12 +106,85 @@ class QueueTests(unittest.TestCase):
         for job in (first,second):
             self.assertTrue(job.source.exists());self.assertEqual(json.loads((job.stage/'Queue job.json').read_text())['state'],'cancelled')
             self.assertFalse((job.destination/f'{job.name}.mp4').exists())
-    def test_bounded_queue_and_close_protection(self):
-        jobs=[make_job(self.base,f'job{i}') for i in range(4)]
-        for job in jobs[:3]:self.q.submit(job)
-        with self.assertRaisesRegex(RuntimeError,'queue is full'):self.q.submit(jobs[3])
+    def test_unlimited_number_of_waiting_jobs_and_close_protection(self):
+        jobs=[make_job(self.base,f'job{i}') for i in range(12)]
+        for job in jobs:self.q.submit(job)
+        self.assertEqual(self.q.pending_count(),12)
+        self.assertEqual(self.q.storage_reservation(),(sum(j.source_bytes for j in jobs),max(j.source_bytes for j in jobs)))
         with self.assertRaisesRegex(RuntimeError,'finish before closing'):self.q.close()
-        self.release.set();self.wait_terminal(3)
+        self.release.set();result=self.wait_terminal(12)
+        self.assertTrue(all(k=='done' for k,_ in result.values()))
+
+    def test_output_storage_preflight_preserves_verified_video(self):
+        job=make_job(self.base,'lowspace')
+        self.q.submit(job)
+        self.assertEqual(self.entered.get(timeout=3),'lowspace')
+        with patch.object(disc.shutil,'disk_usage',return_value=type('Space',(),{'free':0})()):
+            self.release.set()
+            result=self.wait_terminal(1)
+        kind,(path,detail)=result[job.id]
+        self.assertEqual(kind,'failed')
+        self.assertIn('Not enough space in the output folder',detail)
+        self.assertTrue((path/'Verified'/'Title 01.mp4').is_file())
+        self.assertFalse((job.destination/'lowspace.mp4').exists())
+
+class StorageTests(unittest.TestCase):
+    def test_reserves_for_all_pending_outputs_and_single_largest_staging_job(self):
+        base=disc.DVD_STORAGE_BUFFER
+        self.assertEqual(disc.dvd_space_required(100,200,150,True),base+100+200+100+150)
+        self.assertEqual(disc.dvd_space_required(300,200,150,True),base+300+200+300+300)
+    def test_refusal_before_copy_when_pending_reserve_would_exceed_free_space(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'disc';source=root/'VIDEO_TS';source.mkdir(parents=True)
+            (source/'VTS_01_1.VOB').write_bytes(b'1234567890')
+            stage=Path(td)/'stage';stage.mkdir()
+            required=disc.dvd_space_required(10,40,20,True)
+            with patch.object(disc.shutil,'disk_usage',return_value=type('Space',(),{'free':required-1})()):
+                with self.assertRaisesRegex(disc.InsufficientDvdStorage,'available; approximately'):
+                    disc.stage_dvd_source(root,stage,reserve_bytes=40,reserve_output=True,largest_pending_bytes=20)
+            self.assertEqual(list(stage.iterdir()),[])
+            with patch.object(disc.shutil,'disk_usage',return_value=type('Space',(),{'free':required})()):
+                local=disc.stage_dvd_source(root,stage,reserve_bytes=40,reserve_output=True,largest_pending_bytes=20)
+            self.assertEqual((local/'VTS_01_1.VOB').read_bytes(),b'1234567890')
+
+class WatchdogTests(unittest.TestCase):
+    def engine(self):
+        engine=disc.DvdEngine();engine.events=queue.Queue();return engine
+    def test_repeated_same_percent_is_detected_as_stalled(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine=self.engine();out=Path(td)/'test.mp4';log=Path(td)/'test.log'
+            code='import time;\nwhile True:\n print("Encoding: task 1 of 1, 24.00 %",flush=True);time.sleep(.05)'
+            started=time.monotonic()
+            with patch.object(disc,'DVD_STALL_SECONDS',.4),patch.object(disc,'DVD_WAIT_NOTICE_SECONDS',.1):
+                with self.assertRaises(disc.DvdStalled):
+                    engine.command([sys.executable,'-u','-c',code,'-t','1','-o',str(out)],log_path=log)
+            self.assertLess(time.monotonic()-started,4)
+            self.assertIsNone(engine.proc)
+            self.assertIn('24.00 %',log.read_text())
+            self.assertTrue(any(k=='watchdog' and v for k,v in engine.events.queue))
+    def test_output_growth_prevents_false_stall_despite_unchanged_percent(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine=self.engine();out=Path(td)/'test.mp4'
+            code='import time,sys;\nwith open(sys.argv[-1],"wb") as f:\n for i in range(12):\n  f.write(b"x"*100);f.flush();print("Encoding: task 1 of 1, 24.00 %",flush=True);time.sleep(.08)'
+            with patch.object(disc,'DVD_STALL_SECONDS',.4),patch.object(disc,'DVD_WAIT_NOTICE_SECONDS',.1):
+                engine.command([sys.executable,'-u','-c',code,'-t','1','-o',str(out)])
+            self.assertEqual(out.stat().st_size,1200)
+    def test_verification_timeout_terminates_unresponsive_process(self):
+        engine=self.engine()
+        with patch.object(disc,'DVD_VERIFY_TIMEOUT_SECONDS',.4),patch.object(disc,'DVD_WAIT_NOTICE_SECONDS',.1):
+            with self.assertRaisesRegex(disc.DvdStalled,'verification did not finish'):
+                engine.command([sys.executable,'-c','import time; time.sleep(10)'])
+        self.assertIsNone(engine.proc)
+    def test_scan_watchdog_terminates_stalled_process(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine=self.engine();log=Path(td)/'scan.log';real=disc.subprocess.Popen
+            def simulate(args,**kwargs):
+                return real([sys.executable,'-c','import time;time.sleep(10)'],**kwargs)
+            with patch.object(disc.subprocess,'Popen',side_effect=simulate),patch.object(disc,'DVD_STALL_SECONDS',.4),patch.object(disc,'DVD_WAIT_NOTICE_SECONDS',.1):
+                with self.assertRaisesRegex(disc.DvdStalled,'title scan stopped progressing'):
+                    engine.scan_dvd_titles('hb',Path(td),[],log)
+            self.assertIsNone(engine.proc)
+
 
 class BenchmarkTests(unittest.TestCase):
     def test_benchmark_faster_verified_hardware_and_cache(self):

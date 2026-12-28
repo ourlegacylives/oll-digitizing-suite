@@ -319,11 +319,11 @@ the feature on an actual capture station before rolling out to all PCs.
    the disc copy remains available for recovery.
 
 The queue runs a single encoder in the background while the foreground
-drive reads another disc. Up to three DVD conversions may be outstanding
-(including the active conversion). The app checks for enough temporary
-storage to hold the new raw DVD copy, an approximate MP4 output reserve,
-and reserves for existing queued conversions. On low storage or a full
-queue, allow existing jobs to finish first. Each job keeps its original
+drive reads another disc. Starting with v2.0.31, there is no fixed
+DVD-count limit. Admission depends on available temporary storage,
+with estimated output reserves for all pending DVD conversions and
+a free-space buffer. On low storage, allow existing jobs to finish or
+free space before copying another DVD. Each job keeps its original
 name and destination, even if the next disc is for another client.
 
 On the first DVD conversion of a session, the app checks HandBrake's
@@ -348,3 +348,37 @@ manually. Hardware availability and speed depend on the station. The
 automated tests simulate copying while encoding, encoder selection,
 software fallback, per-disc destinations, cancellations and failures;
 test one actual DVD station before wider deployment.
+
+
+### Storage-based DVD queue and stall recovery (v2.0.31)
+
+- The DVD queue has no fixed disc-count cap. Before reading each new
+  DVD, the app estimates space for the raw DVD copy, all outstanding
+  MP4 outputs, one additional temporary output for the largest DVD
+  (the single encoding/publication worker), and a 1 GiB safety buffer.
+  If the estimate exceeds currently free temporary space, the operator
+  sees an explicit warning showing available, required and additional
+  space. Copying does not start. The entered name and destination are
+  retained, and existing conversions keep running. The estimate is
+  intentionally conservative; compressed output size varies, and
+  duplicated DVD titles or failed attempts can consume extra space.
+- If storage becomes critically low during copying or encoding, the
+  incomplete attempt is stopped safely. Final destination free space
+  is checked against the actual verified MP4 bytes before publication.
+  Failed outputs and local DVD copies remain available for recovery.
+- Queue status distinguishes encoding (including actual title percentage
+  and ETA when available), retrying, verification, saving and a possible
+  stall. Overall progress can remain unchanged during a retry, but its
+  title progress and retry label show what is happening.
+- A local HandBrake encode with neither new media progress nor output
+  file growth for five minutes is stopped and enters the existing bounded
+  software/alternate-reader recovery workflow. An advance in encoded
+  data resets the watchdog, so slow but advancing jobs continue. A notice
+  appears after 60 seconds without progress; local DVD-title scans have
+  a ten-minute total / five-minute inactivity limit, and DVD verification
+  commands have a three-minute time limit. Unrecoverable jobs are marked
+  Needs attention and the queue moves to the next disc, preserving local
+  recovery files. Storage errors do not cause repeated encoder retries.
+- This does not override a physically stalled optical-drive or network
+  driver call. The existing read-once DVD workflow, hardware benchmark,
+  verification, and per-disc naming behavior remain unchanged.

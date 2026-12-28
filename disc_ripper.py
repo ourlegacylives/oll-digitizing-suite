@@ -3,7 +3,7 @@ import native_cd
 import wave
 import math
 import plistlib
-import os, sys, shutil, subprocess, threading, queue, tempfile, traceback, ctypes, re, json, time
+import os, sys, shutil, subprocess, threading, queue, tempfile, traceback, ctypes, re, json, time, errno
 from pathlib import Path
 from dataclasses import dataclass, field
 import tkinter as tk
@@ -19,6 +19,34 @@ SYSTEM_FILES={'thumbs.db','desktop.ini','.ds_store','autorun.inf','readme.htm','
 WEB_UI_IMAGE=re.compile(r'(?i)(?:button|btn|icon|nav|sprite|spacer|pixel|arrow|bullet|separator|divider|loading|spinner|favicon|blank)(?:[_ -].*|\d+)?')
 
 class Cancelled(Exception): pass
+class InsufficientDvdStorage(RuntimeError): pass
+class DvdStalled(RuntimeError): pass
+
+DVD_STORAGE_BUFFER=1024**3
+DVD_CRITICAL_FREE=128*1024**2
+DVD_STALL_SECONDS=300
+DVD_WAIT_NOTICE_SECONDS=60
+DVD_SCAN_TIMEOUT_SECONDS=600
+DVD_VERIFY_TIMEOUT_SECONDS=180
+
+def storage_gb(value):
+    return f'{max(0,value)/1024**3:.1f} GB'
+
+def is_storage_error(exc):
+    return getattr(exc,'errno',None) in (errno.ENOSPC,getattr(errno,'EDQUOT',-1)) or getattr(exc,'winerror',None) in (39,112)
+
+def dvd_space_required(source_bytes,reserved_bytes=0,largest_pending_bytes=0,reserve_output=False):
+    # Raw copy plus approximate final outputs for pending jobs, and one
+    # extra staged output (the single active encoder/publication worker).
+    # Keep a separate free-space cushion; actual encoded size can vary.
+    return (source_bytes+DVD_STORAGE_BUFFER+reserved_bytes
+            +(source_bytes+max(source_bytes,largest_pending_bytes) if reserve_output else 0))
+
+def storage_warning(free,needed,where='Temporary storage'):
+    return (f'{where}: {storage_gb(free)} available; approximately {storage_gb(needed)} needed.\n'
+            f'Free about {max(0.1,math.ceil(max(0,needed-free)/1024**3*10)/10):.1f} GB more space, or let the existing DVD conversions finish.\n'
+            'The DVD has not been queued. You can try again using the same name and destination.')
+
 
 def safe_export_name(stem):
     stem=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',str(stem)).strip(' .') or 'Video'
@@ -134,7 +162,7 @@ def publish_disc_outputs(outputs,dest,name,check=lambda:None):
         except OSError:pass
     return folder if grouped else written[0]
 
-def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None,reserve_bytes=0,reserve_output=False):
+def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None,reserve_bytes=0,reserve_output=False,largest_pending_bytes=0):
     """Copy DVD-Video files once, sequentially, before any decoder opens them.
     Never use a partly copied file as a DVD source; retain it for recovery.
     """
@@ -150,9 +178,9 @@ def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None,re
     total=sum(size for _,size in entries)
     if total<=0:raise RuntimeError('The DVD video files are empty.')
     free=shutil.disk_usage(stage).free
-    needed=total+512*1024**2+reserve_bytes+(total if reserve_output else 0)
+    needed=dvd_space_required(total,reserve_bytes,largest_pending_bytes,reserve_output)
     if free<needed:
-        raise RuntimeError(f'Not enough temporary disk space for this DVD and pending conversions. At least {needed/1024**3:.1f} GB free is needed. Let existing jobs finish or free space, then try again.')
+        raise InsufficientDvdStorage('Not enough temporary disk space.\n\n'+storage_warning(free,needed))
     local=stage/'DVD source'/'VIDEO_TS'
     local.mkdir(parents=True)
     copied=0;last_report=0
@@ -171,11 +199,14 @@ def stage_dvd_source(root,stage,check=lambda:None,report=lambda fraction:None,re
                     dst.write(block);size+=len(block);copied+=len(block)
                     now=time.monotonic()
                     if now-last_report>=.25:
+                        if shutil.disk_usage(stage).free<DVD_CRITICAL_FREE:
+                            raise InsufficientDvdStorage('Temporary storage is nearly full. The DVD copy was stopped safely; partial files are retained. Free space or let existing jobs finish before trying again.')
                         report(min(1,copied/total));last_report=now
             if size!=expected:raise IOError(f'Copied {size} bytes; expected {expected}.')
             partial.rename(target)
         except Cancelled:raise
         except OSError as e:
+            if is_storage_error(e):raise InsufficientDvdStorage('Temporary storage filled up while reading this DVD. No incomplete DVD has been queued. Free space or let existing jobs finish, then try again. Partial files are retained in the recovery folder.') from e
             raise RuntimeError(f'Could not copy DVD file {path.name}. The disc or drive may be unreadable, or temporary storage may be unavailable. No incomplete DVD will be encoded. Try cleaning the disc, another drive, or checking free space.\nDetails: {e}') from e
     check();report(1)
     return local
@@ -584,9 +615,6 @@ class App(Embedded):
             mode,names=options
         dest.mkdir(parents=True,exist_ok=True); self.progress.configure(mode='determinate',value=0)
         if any(k=='DVD title set' for k,p in items):
-            if self.dvd_queue.pending_count()>=self.dvd_queue.limit:
-                self.status.configure(text='DVD queue full • wait for a conversion to finish')
-                self.show_dvd_queue();return
             self.read_dvd_for_queue(root,dest,name,hb)
             return
         def work():
@@ -700,13 +728,20 @@ class App(Embedded):
         def work():
             stage=Path(tempfile.mkdtemp(prefix='OLL-disc-'))
             try:
+                reserved,largest=self.dvd_queue.storage_reservation()
                 source=stage_dvd_source(root,stage,self.check,
                     lambda fraction:self.events.put(('progress',(100*fraction,'Reading DVD • do not eject yet'))),
-                    reserve_bytes=self.dvd_queue.reserved_bytes(),reserve_output=True)
+                    reserve_bytes=reserved,reserve_output=True,largest_pending_bytes=largest)
                 self.check()
                 job=DvdJob(stage,source,dest,name,hb,sum(p.stat().st_size for p in source.iterdir() if p.is_file()))
                 self.dvd_queue.submit(job)
                 self.events.put(('dvd_copied',entered))
+            except InsufficientDvdStorage as e:
+                detail=str(e)
+                try:stage.rmdir()
+                except OSError:
+                    self.events.put(('partial',stage));detail+=f'\n\nRecovery folder: {stage}'
+                self.events.put(('storage_warning',detail))
             except Cancelled:self.events.put(('partial',stage));raise
             except Exception as e:
                 self.events.put(('partial',stage))
@@ -760,12 +795,25 @@ class App(Embedded):
 
     def scan_dvd_titles(self,hb,source,reader,log):
         args=[hb,'-i',str(source),'-t','0','--scan','--json','--previews','1',*reader]
+        self.events.put(('watchdog',None))
         with log.open('wb') as f:
             p=subprocess.Popen(args,stdout=f,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0));self.proc=p
+            start=last=time.monotonic();size=0;warned=False
             try:
                 while p.poll() is None:
-                    if self.stop.wait(.2):p.kill();p.wait();raise Cancelled()
-            finally:self.proc=None
+                    if self.stop.wait(.2):raise Cancelled()
+                    now=time.monotonic();current=log.stat().st_size
+                    if current>size:
+                        size=current;last=now
+                        if warned:self.events.put(('watchdog',None));warned=False
+                    if now-start>=DVD_SCAN_TIMEOUT_SECONDS or now-last>=DVD_STALL_SECONDS:
+                        raise DvdStalled('DVD title scan stopped progressing or exceeded its time limit.')
+                    if now-last>=DVD_WAIT_NOTICE_SECONDS and not warned:
+                        self.events.put(('watchdog','Waiting for DVD title scan…'));warned=True
+            finally:
+                if p.poll() is None:
+                    p.kill();p.wait()
+                self.proc=None;self.events.put(('watchdog',None))
         raw=log.read_text(errors='replace')
         marker=raw.find('Title Set:');start=raw.find('{',marker) if marker>=0 else -1
         if p.returncode or start<0:raise RuntimeError('DVD titles could not be read. See '+log.name)
@@ -839,13 +887,17 @@ class App(Embedded):
                 log=work/f'Title {idx:02} attempt {n}.log'
                 try:
                     self.command(base+options,report,log_path=log)
+                    high_water=100
+                    self.events.put(('progress',(20+75*(i+1)/len(titles),f'Checking title {idx} • verifying video and duration')))
                     self.verify_video(out,t)
+                    self.events.put(('progress',(20+75*(i+1)/len(titles),f'Saving verified title {idx}')))
                     verified=publish_file(out,ready,f'Title {idx:02}','.mp4',check=self.check)
                     outputs.append((verified,verified.relative_to(ready),True))
                     success=True
                     break
                 except Cancelled:raise
                 except Exception as e:
+                    if isinstance(e,InsufficientDvdStorage) or is_storage_error(e):raise
                     errors.append(f'{encoder}: {e}')
                     if encoder!='x264':
                         self.disable_dvd_encoder(hb);chosen='x264'
@@ -969,6 +1021,9 @@ class App(Embedded):
                     self.summary.configure(text='Safe to eject • conversion continues in the background')
                     if self.name.get()==v:self.name.set('')
                     self.name_entry.focus_set()
+                elif k=='storage_warning':
+                    self.set_busy(False);self.status.configure(text='Not enough storage • try again when space is free')
+                    messagebox.showwarning('Not enough storage',v)
                 elif k=='detected':
                     self.auto_pending=False; source,key=v
                     if not self.busy and source==self.source.get() and key!=self.auto_key:
@@ -1069,7 +1124,8 @@ class App(Embedded):
         finished=sum(r['state']=='Complete' for r in rows)
         if active:
             r=active[0];name=r['name'][:28]+('…' if len(r['name'])>28 else '')
-            summary=f'DVD queue • {name} {r["progress"]:.0f}% • {waiting} waiting'
+            activity=r.get('activity','')
+            summary=f'DVD queue • {name} {r["progress"]:.0f}%'+(f' • {activity}' if activity else '')+f' • {waiting} waiting'
         else:summary=f'DVD queue • {waiting} waiting • {finished} complete' if rows else 'DVD queue • No jobs'
         if failed:summary+=f' • {failed} need attention'
         self.queue_indicator.configure(text=summary,fg='#ffb0a6' if failed else WHITE if active else MUTED)
@@ -1083,7 +1139,7 @@ class App(Embedded):
 
     def update_queue_selection(self):
         sel=self.queue_tree.selection();r=self.queue_rows.get(sel[0]) if sel else None
-        self.queue_detail.configure(text=(r['detail'][:420] if r else 'Select a disc to see details.'))
+        self.queue_detail.configure(text=((r.get('watchdog') or r['detail'])[:420] if r else 'Select a disc to see details.'))
         self.queue_open.configure(state='normal' if r and r.get('path') and r['state'] not in ('Waiting','Converting','Cancelling') else 'disabled')
         self.queue_cancel.configure(state='normal' if r and r['state'] in ('Waiting','Converting') else 'disabled')
 
@@ -1107,22 +1163,32 @@ class App(Embedded):
         else:
             r=self.queue_rows.get(key)
             if not r:return
-            if k=='started':r.update(state='Converting',detail='Preparing local DVD copy…')
+            if k=='started':r.update(state='Converting',detail='Preparing local DVD copy…',activity='Preparing')
             elif k=='progress':
-                pct,label=v;r.update(progress=max(r['progress'],max(0,min(99,(pct-20)*100/77))),detail=label)
+                pct,label=v
+                activity=('Retrying' if 'retry' in label.lower() else 'Verifying' if 'checking' in label.lower() else 'Saving' if 'saving' in label.lower() else 'Scanning' if 'scanning' in label.lower() else 'Encoding')
+                r.update(progress=max(r['progress'],max(0,min(99,(pct-20)*100/77))),detail=label,activity=activity,watchdog=None)
             elif k=='phase':r['detail']=v
+            elif k=='watchdog':
+                r['watchdog']=v
+                if v:r['activity']='Waiting for progress'
+                elif r.get('activity')=='Waiting for progress':r['activity']='Working'
             elif k=='engine':r['detail']='Encoder: '+v
             elif k=='live_source':self.queue_preview_id=key;self.queue_preview_source=v
             elif k=='live':
-                pct,label,titlepct,_,_=v;r.update(progress=max(r['progress'],max(0,min(99,(pct-20)*100/77))),detail=label)
+                pct,label,titlepct,fps,eta=v
+                detail=f'{label} • title {titlepct:.1f}%'+(f' • {fps:.0f} fps' if fps else '')+(f' • ETA {clock(eta)}' if eta is not None else '')
+                activity=f'Retry {titlepct:.0f}%' if 'retry' in label.lower() else f'Title {titlepct:.0f}%'
+                r.update(progress=max(r['progress'],max(0,min(99,(pct-20)*100/77))),detail=detail)
+                if not r.get('watchdog'):r['activity']=activity
                 if not self.busy and self.queue_preview_id==key and self.queue_preview_source:
                     if self.live_target!=self.queue_preview_source:
                         self.live_generation+=1;self.live_target=self.queue_preview_source;self.live_failures=0;self.live_last=0
                     self.request_live_frame(titlepct,background=True)
             elif k=='done':
-                path,count=v;r.update(state='Complete',progress=100,detail=f'{count} file(s) saved to {path}',path=path);self.last_output=path
+                path,count=v;r.update(state='Complete',progress=100,detail=f'{count} file(s) saved to {path}',path=path,watchdog=None,activity='');self.last_output=path
             elif k in ('failed','cancelled'):
-                path,detail=v;r.update(state='Needs attention' if k=='failed' else 'Cancelled',detail=detail,path=path);self.last_output=path
+                path,detail=v;r.update(state='Needs attention' if k=='failed' else 'Cancelled',detail=detail,path=path,watchdog=None,activity='');self.last_output=path
             if k in ('done','failed','cancelled') and self.queue_preview_id==key:
                 self.queue_preview_id=None;self.queue_preview_source=None
                 if not self.busy:self.live_generation+=1;self.live_target=None
@@ -1161,7 +1227,6 @@ def dvd_encoder_options(encoder,automatic=True):
 
 class DvdEngine:
     """Independent local-only worker: no Tk widgets and no optical drive handle."""
-    command=App.command
     scan_dvd_titles=App.scan_dvd_titles
     encode_dvd=App.encode_dvd
     verify_video=App.verify_video
@@ -1172,6 +1237,66 @@ class DvdEngine:
         self.hb_capabilities={};self.encoder_cache={}
     def disable_dvd_encoder(self,hb):
         self.encoder_cache[hb]='x264'
+    def command(self,args,report=None,log_path=None):
+        # Watch media progress instead of counting repeated console messages.
+        # Output growth also counts; verification has its own absolute limit.
+        self.check()
+        encoding='-o' in args and '-t' in args
+        out=Path(args[args.index('-o')+1]) if encoding else None
+        self.events.put(('watchdog',None))
+        with tempfile.TemporaryDirectory(prefix='oll-dvd-log-') as td:
+            path=Path(log_path) if log_path is not None else Path(td)/'engine.log'
+            with path.open('wb') as log,path.open('rb') as reader:
+                p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                self.proc=p;started=last=time.monotonic();last_space_check=0;size=0;position=(-1,-1.0);pending='';warned=False
+                try:
+                    while p.poll() is None:
+                        if self.stop.wait(.2):raise Cancelled()
+                        now=time.monotonic();advanced=False
+                        data=reader.read(65536)
+                        if data:
+                            chunk=data.decode(errors='replace')
+                            if report:report(chunk)
+                            pending+=chunk;lines=re.split(r'[\r\n]',pending);pending=lines.pop()[-8192:]
+                            for line in lines:
+                                result=hb_progress(line)
+                                if result:
+                                    task=re.search(r'(?i)task\s+(\d+)\s+of\s+\d+',line)
+                                    current=(int(task[1]) if task else 0,result[0])
+                                    if current>position:position=current;advanced=True
+                        if out is not None:
+                            if now-last_space_check>=2:
+                                last_space_check=now
+                                if shutil.disk_usage(out.parent).free<DVD_CRITICAL_FREE:
+                                    raise InsufficientDvdStorage('Temporary storage is nearly full. Conversion was stopped safely; recovery files are retained.')
+                            try:current_size=out.stat().st_size
+                            except FileNotFoundError:current_size=0
+                            if current_size>size:size=current_size;advanced=True
+                        if advanced:
+                            last=now
+                            if warned:self.events.put(('watchdog',None));warned=False
+                        elapsed=now-(last if encoding else started)
+                        if encoding and elapsed>=DVD_STALL_SECONDS:
+                            raise DvdStalled('DVD encoder made no progress for five minutes. This attempt was stopped; the local copy will be used for recovery.')
+                        if not encoding and elapsed>=DVD_VERIFY_TIMEOUT_SECONDS:
+                            raise DvdStalled('DVD verification did not finish within its time limit.')
+                        if elapsed>=DVD_WAIT_NOTICE_SECONDS and not warned:
+                            self.events.put(('watchdog','No encoder progress • checking for a stall…' if encoding else 'Verification is still running…'));warned=True
+                    if report:
+                        data=reader.read()
+                        if data:report(data.decode(errors='replace'))
+                    if p.returncode:
+                        reader.seek(0,2);reader.seek(max(0,reader.tell()-4000));tail=reader.read().decode(errors='replace')
+                        if re.search(r'no space left|disk (?:is )?full|not enough space|insufficient disk space|disk quota exceeded',tail,re.I):
+                            raise InsufficientDvdStorage('Temporary storage ran out during DVD conversion. Verified and recovery files are retained.')
+                        raise RuntimeError('Conversion failed.\n'+tail)
+                finally:
+                    if p.poll() is None:
+                        try:
+                            p.terminate();p.wait(timeout=4)
+                        except subprocess.TimeoutExpired:
+                            p.kill();p.wait()
+                    self.proc=None;self.events.put(('watchdog',None))
     def bounded(self,args,timeout=30):
         self.check()
         with tempfile.TemporaryFile() as log:
@@ -1246,7 +1371,6 @@ class QueueEvents:
 
 class DvdQueue:
     """One local encode worker. A separate foreground reader can fill its queue."""
-    limit=3
     def __init__(self,events,preview_lock,engine_factory=DvdEngine):
         self.events=events;self.preview_lock=preview_lock
         self.jobs={};self.lock=threading.Lock();self.pending=queue.Queue();self.closed=False
@@ -1255,6 +1379,10 @@ class DvdQueue:
         with self.lock:return len(self.jobs)
     def reserved_bytes(self):
         with self.lock:return sum(job.source_bytes for job in self.jobs.values())
+    def storage_reservation(self):
+        with self.lock:
+            sizes=[job.source_bytes for job in self.jobs.values()]
+            return sum(sizes),max(sizes,default=0)
     def manifest(self,job,state,detail=''):
         # Snapshot the original destination/name independently of any later UI edits.
         temp=job.stage/'Queue job.json.tmp'
@@ -1264,7 +1392,6 @@ class DvdQueue:
     def submit(self,job):
         with self.lock:
             if self.closed:raise RuntimeError('DVD queue is closed.')
-            if len(self.jobs)>=self.limit:raise RuntimeError('DVD queue is full. Wait for an existing conversion to finish.')
             if job.id in self.jobs:raise RuntimeError('This DVD is already queued.')
             self.manifest(job,'waiting')
             self.jobs[job.id]=job
@@ -1301,6 +1428,10 @@ class DvdQueue:
                 outputs=engine.encode_dvd(job.hb,job.source,job.stage,True)
                 engine.check()
                 events.put(('progress',(97,'Saving verified videos')))
+                needed=sum(path.stat().st_size for path,_,_ in outputs)
+                free=shutil.disk_usage(job.destination).free
+                if free<needed:
+                    raise InsufficientDvdStorage(f'Not enough space in the output folder. {storage_gb(free)} available; {storage_gb(needed)} needed. Verified videos are retained in the recovery folder.')
                 published=publish_disc_outputs(outputs,job.destination,job.name,engine.check)
                 with self.preview_lock:
                     shutil.rmtree(job.stage,ignore_errors=True)
